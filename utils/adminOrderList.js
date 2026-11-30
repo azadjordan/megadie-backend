@@ -1,5 +1,7 @@
+import { courierPickupStateExpression, pickupWorkStates } from './courierPickupState.js';
+
 // Read-only list facts. This pipeline also drives shortcut counts before pagination.
-export const ADMIN_LIST_WORK = ['needsAdmin', 'preparation', 'toInvoice', 'toDeliver', 'toFinalize'];
+export const ADMIN_LIST_WORK = ['needsAdmin', 'preparation', 'toInvoice', 'courierPickup', 'toDeliver', 'toFinalize'];
 const value = (field, fallback = null) => ({ $ifNull: [field, fallback] });
 const exists = field => ({ $ne: [value(field), null] });
 const shipping = { $eq: ['$status', 'Shipping'] };
@@ -16,6 +18,7 @@ const held = and(departed, not(exists('$deliveryMovement.slotsReturnedAt')));
 const out = and(held, not(exists('$deliveryMovement.returnedAt')));
 
 export const adminListWorkExpression = work => {
+  if (work === 'courierPickup') return { $in: ['$courierPickupState', pickupWorkStates] };
   if (work === 'needsAdmin') return { $gt: ['$helpRequestedItems', 0] };
   if (work === 'preparation') return and(not(finalized), { $or: [
     { $eq: ['$status', 'Processing'] }, and(shipping, not(packed), not(held)),
@@ -27,7 +30,7 @@ export const adminListWorkExpression = work => {
 export function adminOrderListPipeline(filter = {}) {
   return [
     { $match: filter },
-    { $project: { _id: 1, createdAt: 1, status: 1, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
+    { $project: { _id: 1, createdAt: 1, status: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
     { $set: { _listHelpProducts: { $cond: [and(shipping, published, not(finalized)), { $setUnion: [
       { $map: { input: { $filter: { input: value('$packingHelp', []), as: 'request', cond: { $eq: [value('$$request.resolvedAt'), null] } } }, as: 'request', in: '$$request.product' } }, [],
     ] }, []] } } },

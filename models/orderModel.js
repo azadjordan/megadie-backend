@@ -44,6 +44,13 @@ const orderSchema = new mongoose.Schema(
     packingWorker: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
     // Missing on legacy orders; explicit null means delivery is unassigned.
     deliveryWorker: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
+    pickupPlan: { type: String, enum: ['courier', 'company', 'collection'] },
+    courierBooking: { type: new mongoose.Schema({
+      courierName: String, bookedAt: Date, reviewRequiredAt: Date, bookedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, bookedByName: String,
+    }, { _id: false }), select: false },
+    courierPickupAlert: { type: new mongoose.Schema({
+      readyAt: Date, nextAttemptAt: Date, sentAt: Date, attempts: Number, claim: String, leaseUntil: Date,
+    }, { _id: false }), select: false },
     packingSentAt: { type: Date },
     packingHandoverAt: { type: Date },
     packedAt: { type: Date },
@@ -141,7 +148,7 @@ const orderSchema = new mongoose.Schema(
       slotsReturnedAt: Date,
     }, { _id: false }), default: undefined },
     deliveryHistory: { type: [{
-      action: { type: String, enum: ["assigned", "departed", "delivered", "collected", "returned", "reshelved", "corrected"] },
+      action: { type: String, enum: ["assigned", "departed", "delivered", "collected", "returned", "reshelved", "corrected", "courier_booked", "courier_booking_cleared", "courier_booking_confirmed"] },
       method: { type: String, enum: ["courier", "company", "collection"] },
       handler: String,
       worker: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
@@ -257,6 +264,7 @@ orderSchema.set("toObject", {
 });
 
 /* ========== Indexes ========== */
+orderSchema.index({ 'courierPickupAlert.nextAttemptAt': 1 }, { sparse: true });
 orderSchema.index({ createdAt: -1, _id: -1 });
 orderSchema.index({ status: 1, createdAt: -1, _id: -1 });
 orderSchema.index({ user: 1, createdAt: -1, _id: -1 });

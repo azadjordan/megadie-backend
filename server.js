@@ -39,8 +39,13 @@ import packingRoutes from "./routes/packingRoutes.js";
 import { notFound, errorHandler } from "./middleware/errorMiddleware.js";
 import { startPackingHelpNotifications } from "./utils/packingHelpNotifications.js";
 
+import { startCourierPickupNotifications } from './utils/courierPickupNotifications.js';
+
 // ✅ Initialize and connect to DB
-connectDB().then(startPackingHelpNotifications);
+connectDB().then(() => {
+  startPackingHelpNotifications();
+  startCourierPickupNotifications();
+});
 
 const app = express();
 app.set("trust proxy", 1);

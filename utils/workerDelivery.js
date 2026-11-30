@@ -7,6 +7,7 @@ import { buildCartonLabel, deliveryLocationReason, resolveOrderDelivery } from '
 import { deliveryIsOut } from './deliveryMovementState.js';
 import { canReadDelivery, deliveryWorkerId, deliveryWorkerFilter, setDeliveryWorker } from './deliveryAssignmentState.js';
 import { getOrderMovement } from './orderMovement.js';
+import { syncCourierPickupAlert } from './courierPickup.js';
 import { getWorkerWorkOrder } from './workerWork.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
@@ -125,6 +126,7 @@ export async function assignDeliveryWorker({ orderId, actor, workerId, expectedR
     }
     if (out) { order.deliveryMovement.method = 'company'; order.deliveryMovement.worker = worker._id; order.deliveryMovement.handler = worker.name; }
     await order.save({ session });
+    if (order.pickupPlan) await syncCourierPickupAlert(orderId, session);
   });
   // The acknowledgement refreshes admin views and the previous driver's access.
   return { orderId, message: 'Delivery assignment saved.' };

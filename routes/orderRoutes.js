@@ -1,3 +1,4 @@
+import { saveCourierPickup } from '../controllers/courierPickupController.js';
 import { readOrderMovement, saveOrderMovement, deliverOrder } from "../controllers/orderMovementController.js";
 // routes/orderRoutes.js
 import express from "express";
@@ -49,6 +50,7 @@ router.post("/:id/items-preview", protect, admin, requireTrustedOrigin, previewO
 router.put("/:id/items", protect, admin, requireTrustedOrigin, applyOrderItemChanges);
 router.get("/:id/fulfillment-sheet", protect, admin, getOrderFulfillmentSheet);
 router.put("/:id/delivery-details", protect, admin, updateOrderDelivery);
+router.put('/:id/courier-pickup', protect, admin, requireTrustedOrigin, saveCourierPickup);
 
 // Order allocations (admin)
 router.get("/:id/allocations", protect, admin, getOrderAllocations);

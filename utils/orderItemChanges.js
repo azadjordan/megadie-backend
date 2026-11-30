@@ -1,6 +1,7 @@
 import { deliveryStockLockReason } from "./deliveryMovementState.js";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
+import { syncCourierPickupAlert } from './courierPickup.js';
 import Order from "../models/orderModel.js";
 import User from "../models/userModel.js";
 import Invoice from "../models/invoiceModel.js";
@@ -155,6 +156,7 @@ export async function saveOrderItems({ orderId, actor, expectedRevision, items, 
     } else order.orderItems = plan.items;
     await order.save({ session });
     if (!plan.cancelOrder) await recomputeAllocationStatus(orderId, session);
+    if (plan.cancelOrder && order.pickupPlan) await syncCourierPickupAlert(orderId, session);
     return { orderId: id(order), version: order.reservationRevision, cancelled: plan.cancelOrder };
   });
 }

@@ -9,6 +9,7 @@ import { transaction, lockStock, ReservationError } from './orderReservations.js
 import { reservationId as id, isReserved, buildOrderReservationPlan } from './orderReservationPlan.js';
 import { canMarkPacked, packingSummary } from './packingState.js';
 import { deliveryHoldsGoods, deliveryIsOut } from './deliveryMovementState.js';
+import { syncCourierPickupAlert } from './courierPickup.js';
 import { recordWorkerWork, voidWorkerWork } from './workerWork.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
@@ -196,6 +197,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       await recordWorkerWork({ order, type: 'delivered', worker: deliveryWorkerId(order), actor, event: order.deliveryHistory.at(-1), session });
     }
     await order.save({ session });
+    if (order.pickupPlan) await syncCourierPickupAlert(orderId, session);
     return legacy ? { order, quoteDeleted } : view(order, session);
   });
 }

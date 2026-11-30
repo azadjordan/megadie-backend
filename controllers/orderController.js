@@ -14,6 +14,7 @@ import { logInventoryMovement } from "../utils/inventoryMovement.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { getAvailabilityTotalsByProduct } from "../utils/quoteAvailability.js";
 import { deliveryRevisionFilter, getCustomerDeliveryDefaults, getCustomerLocation, resolveOrderDelivery } from "../utils/orderDelivery.js";
+import { readCourierPickup, syncCourierPickupAlert } from '../utils/courierPickup.js';
 import { lockStock } from "../utils/orderReservations.js";
 import { packingStockCheckCounts, stockChecksNeededFilter } from '../utils/packingStockReports.js';
 import { ADMIN_LIST_WORK, adminOrderListPipeline, adminListWorkExpression, strictPaymentDueInvoiceFilter } from '../utils/adminOrderList.js';
@@ -176,7 +177,7 @@ const sanitizeOrderForClient = (order) => {
   delete o.extraFee;
   delete o.assignedTo;
   delete o.preparationMode;
-  for (const key of ["deliveryWorker", "deliveryMovement", "deliveryHistory", "packingWorker", "packingSentAt", "packingHandoverAt", "packedAt", "packedBy", "packingSummary", "packingReports", "packingReportsRevision", "stockChecksPending", "helpRequestedItems", "listAction", "listReviewReason", "invoiceLinkMissing", "packingHelp", "packingActivity", "itemChanges"]) delete o[key];
+  for (const key of ["pickupPlan", "courierBooking", "courierPickupAlert", "deliveryWorker", "deliveryMovement", "deliveryHistory", "packingWorker", "packingSentAt", "packingHandoverAt", "packedAt", "packedBy", "packingSummary", "packingReports", "packingReportsRevision", "stockChecksPending", "helpRequestedItems", "listAction", "listReviewReason", "invoiceLinkMissing", "packingHelp", "packingActivity", "itemChanges"]) delete o[key];
 
   // Strip item pricing
   if (Array.isArray(o.orderItems)) {
@@ -444,6 +445,10 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
   actions.push(`Delete order ${order.orderNumber || order._id}`);
 
   const warnings = [];
+  const pickup = await readCourierPickup(order._id, session);
+  if (['booked', 'review_booking'].includes(pickup?.state)) {
+    warnings.push(`Pickup is booked with ${pickup.booking.courierName}. Contact the courier to cancel the booking before deleting.`);
+  }
   if (deductedQty > 0) {
     warnings.push("Stock was already deducted and will be restored.");
   }
@@ -824,7 +829,10 @@ export const getOrderById = asyncHandler(async (req, res) => {
   const payload = isAdmin ? order.toObject() : sanitizeOrderForClient(order);
   if (isAdmin) payload.stockChecksPending = (await packingStockCheckCounts([order._id])).get(String(order._id)) || 0;
   payload.resolvedDelivery = resolveOrderDelivery(order);
-  if (isAdmin) payload.customerLocation = getCustomerLocation(order.user);
+  if (isAdmin) {
+    payload.customerLocation = getCustomerLocation(order.user);
+    payload.courierPickup = await readCourierPickup(order._id);
+  }
 
   res.status(200).json({
     success: true,
@@ -999,20 +1007,23 @@ export const getOrders = asyncHandler(async (req, res) => {
     if (!ADMIN_LIST_WORK.includes(work)) addFilterCondition(filter, await buildOrderWorkFilter(work));
   }
 
-  const sort = { createdAt: -1, _id: -1 };
+  const sort = work === 'courierPickup' ? { packedAt: 1, createdAt: 1, _id: 1 } : { createdAt: -1, _id: -1 };
 
   const [result] = await Order.aggregate([
     ...adminOrderListPipeline(filter),
     ...(ADMIN_LIST_WORK.includes(work) ? [{ $match: { $expr: adminListWorkExpression(work) } }] : []),
     { $facet: {
       count: [{ $count: 'total' }],
-      page: [{ $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _id: 1, helpRequestedItems: 1, listAction: 1, listReviewReason: 1, invoiceLinkMissing: 1 } }],
+      page: [{ $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _id: 1, helpRequestedItems: 1, listAction: 1, listReviewReason: 1, invoiceLinkMissing: 1, courierPickupState: 1, courierBooking: 1 } }],
     } },
   ]);
   const total = result.count[0]?.total || 0;
   const facts = new Map(result.page.map(row => [String(row._id), row]));
-  const orders = await Order.find({ _id: { $in: result.page.map(row => row._id) } })
-    .populate('user', ORDER_USER_DELIVERY_SELECT).populate(ADMIN_ORDER_INVOICE_POPULATE).sort(sort).lean();
+  const pageIds = result.page.map(row => row._id);
+  const loadedOrders = await Order.find({ _id: { $in: pageIds } })
+    .populate('user', ORDER_USER_DELIVERY_SELECT).populate(ADMIN_ORDER_INVOICE_POPULATE).lean();
+  const ordersById = new Map(loadedOrders.map(order => [String(order._id), order]));
+  const orders = pageIds.map(id => ordersById.get(String(id))).filter(Boolean);
 
   const totalPages = Math.max(Math.ceil(total / limit), 1);
 
@@ -1021,7 +1032,12 @@ export const getOrders = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     message: "Orders retrieved successfully.",
-    data: orders.map(order => ({ ...order, ...facts.get(String(order._id)), stockChecksPending: stockCheckCounts.get(String(order._id)) || 0 })),
+    data: orders.map(order => {
+      const row = facts.get(String(order._id));
+      return { ...order, ...row, stockChecksPending: stockCheckCounts.get(String(order._id)) || 0,
+        ...(row?.courierPickupState === 'needs_pickup' ? { pickupMissingDetails: resolveOrderDelivery(order).missingFields.length > 0 } : {}),
+      };
+    }),
     pagination: {
       page,
       limit,
@@ -1258,6 +1274,7 @@ export const cancelOrderAndCleanup = asyncHandler(async (req, res) => {
       order.allocatedAt = null;
 
       await order.save({ session });
+      if (order.pickupPlan) await syncCourierPickupAlert(orderId, session);
     });
   } finally {
     session.endSession();

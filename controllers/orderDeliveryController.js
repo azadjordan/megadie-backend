@@ -51,7 +51,7 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
       } : {}),
     }, {
       $set: changes, $inc: { deliveryRevision: 1, reservationRevision: 1 },
-    }, { new: true, runValidators: true, session });
+    }, { new: true, runValidators: true, session }).select("+reservationRevision");
     if (!order) {
       const current = await Order.findById(req.params.id).select("status packingSentAt deliveryMovement").session(session || null).lean();
       if (!current) { res.status(404); throw new Error("Order not found."); }
@@ -70,6 +70,7 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
   // Only the optional customer update needs a transaction; ordinary order edits stay one write.
   const order = saveDefault ? await mongoose.connection.transaction(save) : await save();
   res.json({ success: true, message: "Delivery details saved for this order.", data: {
+    pickupVersion: order.reservationRevision || 0,
     _id: order._id, customerId: order.user, preparationMode: order.preparationMode || "", assignedTo: order.assignedTo || "", resolvedDelivery: resolveOrderDelivery(order),
     ...(saveDefault ? { customerLocation: { address: order.deliveryDetails.address, googleMapsUrl: order.deliveryDetails.googleMapsUrl } } : {}),
   } });

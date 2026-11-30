@@ -1,3 +1,5 @@
+import { syncCourierPickupAlert } from './courierPickup.js';
+import { pickupPlans } from './courierPickupState.js';
 import { deliveryStockLockReason } from "./deliveryMovementState.js";
 import { deliveryWorkerId, setDeliveryWorker, hasActiveWorkerWork } from './deliveryAssignmentState.js';
 import mongoose from "mongoose";
@@ -131,13 +133,14 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     deliveryState: deliveryStockLockReason(order) ? (order.deliveryMovement?.returnedAt ? "returned" : order.deliveryMovement?.method === "courier" ? "courier" : "company") : null,
     summary, items: [...products.values()], problems,
     canPack: !problems.length && packingReadyToFinish(order, rows),
-    ...(actor.isAdmin ? { customerId: id(order.user), deliveryWorker: (order.deliveryWorker === undefined ? (order.preparationMode === 'prepare_deliver' ? order.packingWorker : null) : order.deliveryWorker) ? { id: deliveryWorkerId(order), name: (order.deliveryWorker || order.packingWorker)?.name, enabled: Boolean((order.deliveryWorker || order.packingWorker)?.isWorker) } : null, reports, reportsVersion: order.packingReportsRevision || 0, stockChecksPending: reports.filter(report => !report.checkedAt).length, activity: history, editItemsLockReason: await orderItemsLockReason(order, session), hasInvoice, invoiceId: id(billingReference), sendLockReason: deliveryStockLockReason(order), reopenLockReason: deliveryStockLockReason(order), unassignLockReason: packingUnassignLockReason(order, rows), deliveryDetails: delivery.details || {}, customerLocation: getCustomerLocation(order.user), deliverySavedToOrder: delivery.savedToOrder } : {}),
+    ...(actor.isAdmin ? { customerId: id(order.user), pickupPlan: order.pickupPlan || '', deliveryWorker: (order.deliveryWorker === undefined ? (order.preparationMode === 'prepare_deliver' ? order.packingWorker : null) : order.deliveryWorker) ? { id: deliveryWorkerId(order), name: (order.deliveryWorker || order.packingWorker)?.name, enabled: Boolean((order.deliveryWorker || order.packingWorker)?.isWorker) } : null, reports, reportsVersion: order.packingReportsRevision || 0, stockChecksPending: reports.filter(report => !report.checkedAt).length, activity: history, editItemsLockReason: await orderItemsLockReason(order, session), hasInvoice, invoiceId: id(billingReference), sendLockReason: deliveryStockLockReason(order), reopenLockReason: deliveryStockLockReason(order), unassignLockReason: packingUnassignLockReason(order, rows), deliveryDetails: delivery.details || {}, customerLocation: getCustomerLocation(order.user), deliverySavedToOrder: delivery.savedToOrder } : {}),
   };
 }
 
-export async function sendToWorker({ orderId, actor, expectedRevision, workerId, preparationMode, deliveryDetails, expectedDeliveryRevision, saveCustomerLocation: saveDefault = false, expectedCustomerLocation, confirmedMapLocation }) {
+export async function sendToWorker({ orderId, actor, expectedRevision, workerId, preparationMode, pickupPlan, deliveryDetails, expectedDeliveryRevision, saveCustomerLocation: saveDefault = false, expectedCustomerLocation, confirmedMapLocation }) {
   if (typeof saveDefault !== "boolean") throw new ReservationError("saveCustomerLocation must be a boolean.", 400);
   if (!validId(workerId)) throw new ReservationError("Select a worker account.", 400);
+  if (pickupPlan !== undefined && !pickupPlans.includes(pickupPlan)) throw new ReservationError('Choose a delivery plan.', 400);
   let mode;
   try { mode = validatePreparationMode(preparationMode); validateDeliveryDetails(deliveryDetails); }
   catch (error) { throw new ReservationError(error.message, 400); }
@@ -181,9 +184,12 @@ export async function sendToWorker({ orderId, actor, expectedRevision, workerId,
     } else if (order.deliveryWorker === undefined) order.deliveryWorker = previousDriver || null;
     order.packingWorker = worker._id; order.assignedTo = worker.name;
     order.packingSentAt ||= new Date(); order.preparationMode = mode;
+    const setsPickupPlan = pickupPlan !== undefined && mode === 'prepare_only' && !previousDriver;
+    if (setsPickupPlan) order.pickupPlan = pickupPlan;
     order.deliveryDetails = details; order.deliveryRevision = (order.deliveryRevision || 0) + 1;
     order.packingSummary = packingSummary(order, rows);
     await order.save({ session });
+    if (order.packedAt && (setsPickupPlan || order.pickupPlan === 'courier')) await syncCourierPickupAlert(orderId, session);
     return getPackingView(orderId, current, session);
   });
 }
@@ -305,6 +311,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       await order.save({ session });
     }
     await recomputeAllocationStatus(orderId, session);
+    if (order.pickupPlan && ['packed', 'reopen'].includes(action)) await syncCourierPickupAlert(orderId, session);
     return getPackingView(orderId, current, session);
   });
 }
