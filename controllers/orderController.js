@@ -1014,7 +1014,7 @@ export const getOrders = asyncHandler(async (req, res) => {
     ...(ADMIN_LIST_WORK.includes(work) ? [{ $match: { $expr: adminListWorkExpression(work) } }] : []),
     { $facet: {
       count: [{ $count: 'total' }],
-      page: [{ $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _id: 1, helpRequestedItems: 1, listAction: 1, listReviewReason: 1, invoiceLinkMissing: 1, courierPickupState: 1, courierBooking: 1 } }],
+      page: [{ $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _id: 1, helpRequestedItems: 1, listAction: 1, listReviewReason: 1, invoiceLinkMissing: 1, courierPickupState: 1, courierBooking: 1, deliveryAction: 1 } }],
     } },
   ]);
   const total = result.count[0]?.total || 0;

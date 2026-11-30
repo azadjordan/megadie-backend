@@ -92,7 +92,7 @@ test('admin order list facts, shortcuts and legacy filters agree across all page
     const gathered = [];
     for (let page = 1; page <= first.body.pagination.totalPages; page++) gathered.push(...(await get('?work=' + key + '&limit=1&page=' + page)).body.data);
     assert.equal(gathered.length, summary.body.data[key], key);
-    if (['toInvoice', 'toDeliver', 'toFinalize'].includes(key)) assert.ok(gathered.every(row => key === 'toDeliver' ? ['mark-out-for-delivery', 'mark-delivered'].includes(row.listAction) : row.listAction === ({ toInvoice: 'create-invoice', toFinalize: 'finalize-stock' })[key]));
+    if (['toInvoice', 'toDeliver', 'toFinalize'].includes(key)) assert.ok(gathered.every(row => key === 'toDeliver' ? ['handoff', 'receipt'].includes(row.deliveryAction) : row.listAction === ({ toInvoice: 'create-invoice', toFinalize: 'finalize-stock' })[key]));
   }
   const due = await get('?paymentStatus=paymentDue&limit=100');
   assert.deepEqual(due.body.data.map(row => row.orderNumber).sort(), ['DELIVER', 'FINALIZE', 'LEGACY-INVOICE', 'COMPLETE'].sort());

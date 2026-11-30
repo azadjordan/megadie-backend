@@ -61,13 +61,14 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     const page = await context.newPage(); page.on('pageerror', error => state.errors.push(error.message));
     t.after(() => { assert.deepEqual(state.unexpected, []); assert.deepEqual(state.errors, []); });
     await page.goto(origin + '/admin/orders');
-    await page.getByRole('button', { name: out ? 'Mark delivered' : 'Mark out for delivery', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: out ? 'Mark delivered' : 'Mark out for delivery', exact: true }).waitFor();
+    await page.getByRole('button', { name: out ? 'Confirm receipt' : returned ? 'Confirm handoff' : 'Delivery', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: out ? 'Confirm receipt' : 'Mark out for delivery', exact: true }).waitFor();
     return { page, state, dialog: page.getByRole('dialog') };
   }
   async function more(page, label) {
-    await page.getByRole('button', { name: /^More actions for / }).click();
-    await page.getByRole('menuitem', { name: label, exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delivery', exact: true });
+    await dialog.getByText('More delivery actions', { exact: true }).click();
+    await dialog.getByRole('button', { name: label, exact: true }).click();
   }
   await t.test('admin departure shows its location blocker without blocking receipt after departure', async t => {
     const { dialog, state } = await fixture(t, { missingDestination: true });
@@ -75,29 +76,26 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     assert.equal(await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).isDisabled(), true);
     assert.equal(state.writes.length, 0);
     const departed = await fixture(t, { out: true, missingDestination: true });
-    assert.equal(await departed.dialog.getByRole('button', { name: 'Mark delivered', exact: true }).isDisabled(), false);
-    await departed.dialog.getByRole('button', { name: 'Mark delivered', exact: true }).click();
-    await departed.dialog.waitFor({ state: 'hidden' });
+    assert.equal(await departed.dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).isDisabled(), false);
+    await departed.dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).click();
+    await departed.dialog.getByRole('heading', { name: 'Delivery history' }).waitFor();
     assert.equal(departed.state.writes[0].action, 'delivered');
   });
-  await t.test('order details has one departure action while its panel keeps delivery assignment', async t => {
+  await t.test('order details has one Delivery entry with worker assignment inside it', async t => {
     const { page, dialog } = await fixture(t);
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await page.goto(origin + `/admin/orders/${id}`);
-    const panel = page.getByRole('region', { name: 'Delivery assignment', exact: true });
-    await panel.getByRole('button', { name: 'Change delivery worker', exact: true }).waitFor();
-    assert.equal(await panel.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 1);
+    const delivery = page.getByRole('button', { name: 'Delivery', exact: true });
+    await delivery.waitFor();
+    assert.equal(await delivery.count(), 1);
+    await delivery.click();
+    await dialog.getByRole('button', { name: 'Change delivery worker', exact: true }).waitFor();
   });
-  await t.test('owner and courier delivery do not look like a missing worker assignment', async t => {
-    const { page, dialog } = await fixture(t, { unassigned: true });
-    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-    await page.goto(origin + `/admin/orders/${id}`);
-    const panel = page.getByRole('region', { name: 'Delivery assignment', exact: true });
-    await panel.getByText('Ready to deliver', { exact: true }).waitFor();
-    await panel.getByText(/Worker assignment is optional/).waitFor();
-    assert.equal(await panel.getByText('Waiting for delivery assignment', { exact: true }).count(), 0);
-    await panel.getByRole('button', { name: 'Assign delivery worker', exact: true }).waitFor();
+  await t.test('owner and courier delivery do not require a worker assignment', async t => {
+    const { dialog } = await fixture(t, { unassigned: true });
+    const method = dialog.getByRole('combobox', { name: 'Delivery method', exact: true });
+    await method.selectOption('azad');
+    assert.equal(await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).isEnabled(), true);
   });
   await t.test('assigned delivery uses its account without typed names', async t => {
     const { page, state, dialog } = await fixture(t);
@@ -105,13 +103,12 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     await dialog.getByText('Arun', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('textbox').count(), 0);
     await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).evaluate(button => { button.click(); button.click(); });
-    await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes.length, 1); assert.equal(state.writes[0].handler, undefined); assert.equal(state.writes[0].method, undefined);
     assert.equal(state.view.status, 'Shipping');
     await page.getByRole('group', { name: 'Delivery', exact: true }).getByText('Out for delivery', { exact: true }).waitFor();
-    await page.getByRole('button', { name: 'Mark delivered', exact: true }).click();
     assert.equal(await dialog.getByRole('textbox').count(), 0); assert.equal(await dialog.getByRole('checkbox').count(), 0);
-    await dialog.getByRole('button', { name: 'Mark delivered', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).click(); await dialog.getByRole('heading', { name: 'Delivery history' }).waitFor();
     assert.equal(state.view.status, 'Delivered'); assert.deepEqual(state.writes.map(w => w.action), ['departed', 'delivered']);
   });
   for (const [value, name, width] of [['azad', 'Azad', 1440], ['momani', 'Momani', 320]]) await t.test(`${name} is an explicit owner choice with no typed name at ${width}px`, async t => {
@@ -123,7 +120,7 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     assert.equal(await dialog.getByRole('textbox').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.screenshot({ path: `../output/delivery-owner-${value}-${width}.png`, fullPage: true });
-    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes[0].handler, name); assert.equal(state.writes[0].method, 'company'); assert.equal(state.view.isOut, true);
   });
   await t.test('courier requires its own name and switching choices clears stale input', async t => {
@@ -136,42 +133,45 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     await input.fill('   '); assert.equal(await confirm.isDisabled(), true);
     await input.fill('Courier A'); assert.equal(await confirm.isDisabled(), false);
     await select.selectOption('momani'); assert.equal(await dialog.getByRole('textbox').count(), 0);
-    await confirm.click(); await dialog.waitFor({ state: 'hidden' });
+    await confirm.click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes[0].handler, 'Momani'); assert.equal(state.writes[0].method, 'company');
   });
   await t.test('courier choice submits its required name', async t => {
     const { dialog, state } = await fixture(t, { unassigned: true });
     await dialog.getByRole('combobox', { name: 'Delivery method', exact: true }).selectOption('courier');
     await dialog.getByLabel('Courier name', { exact: true }).fill('Courier B');
-    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes[0].handler, 'Courier B'); assert.equal(state.writes[0].method, 'courier');
   });
   await t.test('an older company departure completes using its recorded name without asking for an owner', async t => {
     const { dialog, state } = await fixture(t, { out: true, unassigned: true, legacyCompany: true });
-    await dialog.getByText('Handed to: Former owner', { exact: true }).waitFor();
+    await dialog.getByText('Handed to Former owner', { exact: true }).waitFor();
     assert.equal(await dialog.getByRole('combobox').count(), 0); assert.equal(await dialog.getByRole('textbox').count(), 0);
-    await dialog.getByRole('button', { name: 'Mark delivered', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).click(); await dialog.getByRole('heading', { name: 'Delivery history' }).waitFor();
     assert.equal(state.writes[0].handler, undefined); assert.equal(state.writes[0].method, undefined);
     assert.equal(state.view.deliveredBy, 'Former owner');
   });
   await t.test('customer collection uses an explicit choice without inventing departure', async t => {
-    const { page, dialog, state } = await fixture(t, { unassigned: true }); await dialog.getByRole('button', { name: 'Close' }).click();
-    await more(page, 'Mark delivered');
-    await dialog.getByText('This also covers customer collection.', { exact: false }).waitFor();
-    await dialog.getByRole('combobox', { name: 'Delivery method', exact: true }).selectOption('collection'); assert.equal(await dialog.getByRole('checkbox').count(), 0);
-    await dialog.getByRole('button', { name: 'Confirm customer collection', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    const { page, dialog, state } = await fixture(t, { unassigned: true });
+    await more(page, 'Record receipt');
+    await dialog.getByRole('heading', { name: 'Record receipt', exact: true }).waitFor();
+    await dialog.getByRole('combobox', { name: 'Delivery method', exact: true }).selectOption('collection');
+    assert.equal(await dialog.getByRole('checkbox').count(), 0);
+    await dialog.getByRole('button', { name: 'Confirm collection', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Delivery history' }).waitFor();
     assert.equal(state.writes[0].action, 'collected'); assert.equal(state.view.movement.departedAt, undefined);
-    await more(page, 'Delivery history'); await dialog.getByText('Collected by customer', { exact: true }).waitFor();
+    await dialog.getByText('Collected by customer', { exact: false }).waitFor();
   });
   await t.test('return is an exception under More and keeps goods packed for another departure', async t => {
-    const { page, dialog, state } = await fixture(t, { out: true }); await dialog.getByRole('button', { name: 'Close' }).click();
-    await more(page, 'Returned to store');
+    const { page, dialog, state } = await fixture(t, { out: true });
+    await more(page, 'Return to store');
     assert.equal(await dialog.getByRole('checkbox').count(), 0);
-    await dialog.getByRole('button', { name: 'Returned to store', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Confirm return to store', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Confirm handoff' }).waitFor();
     assert.equal(state.view.holdsGoods, true); assert.equal(state.view.isOut, false);
-    await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
     assert.equal(await dialog.getByRole('checkbox').count(), 0);
-    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.deepEqual(state.writes.map(w => w.action), ['returned', 'departed']);
   });
   await t.test('physical return confirmation appears when editing items on a returned order', async t => {
@@ -196,7 +196,7 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
     await dialog.getByRole('button', { name: 'Check latest delivery' }).click();
     await dialog.getByText('This order is already out for delivery.', { exact: true }).waitFor();
-    assert.equal(state.writes.length, 1); assert.equal(await dialog.getByRole('button', { name: 'Mark delivered', exact: true }).count(), 0);
+    assert.equal(state.writes.length, 1); assert.equal(await dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).count(), 0);
     assert.equal(await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 0);
   });
   await t.test('order details shows one next action and protects stock while goods are out', async t => {
@@ -205,8 +205,8 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     await page.getByLabel('Delivery movement').getByText('Out for delivery', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Assign packing', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Edit items', exact: true }).isDisabled(), true);
-    assert.equal(await page.getByRole('button', { name: 'Mark delivered', exact: true }).count(), 1);
-    await page.getByRole('button', { name: 'Mark delivered', exact: true }).click();
+    assert.equal(await page.getByRole('button', { name: 'Confirm receipt', exact: true }).count(), 1);
+    await page.getByRole('button', { name: 'Confirm receipt', exact: true }).click();
     assert.equal(await dialog.getByRole('checkbox').count(), 0);
     await dialog.getByRole('button', { name: 'Close' }).click();
     await page.screenshot({ path: '../output/simple-delivery-details.png', fullPage: true });
@@ -217,6 +217,6 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: `../output/simple-delivery-${width}.png`, fullPage: true });
     await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' });
-    assert.equal(await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).evaluate(node => node === document.activeElement), true);
+    assert.equal(await page.getByRole('button', { name: 'Delivery', exact: true }).evaluate(node => node === document.activeElement), true);
   });
 });

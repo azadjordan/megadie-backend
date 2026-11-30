@@ -1,14 +1,15 @@
 import mongoose from 'mongoose';
 import Order from '../models/orderModel.js';
 import User from '../models/userModel.js';
-import { canKeepCourierBookingExpression, courierPickupStateExpression, pickupPlans } from './courierPickupState.js';
+import { adminDeliveryActionExpression, canKeepCourierBookingExpression, courierPickupStateExpression, pickupPlans } from './courierPickupState.js';
 import { transaction, ReservationError } from './orderReservations.js';
 
 export async function readCourierPickup(orderId, session = null) {
   const [pickup] = await Order.aggregate([
     { $match: { _id: new mongoose.Types.ObjectId(orderId) } },
+    { $set: { courierPickupState: courierPickupStateExpression } },
     { $project: {
-      _id: 0, state: courierPickupStateExpression, plan: '$pickupPlan',
+      _id: 0, state: '$courierPickupState', nextAction: adminDeliveryActionExpression, plan: '$pickupPlan',
       booking: '$courierBooking', canKeepBooking: canKeepCourierBookingExpression, version: { $ifNull: ['$reservationRevision', 0] },
     } },
   ]).session(session);

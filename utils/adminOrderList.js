@@ -1,4 +1,4 @@
-import { courierPickupStateExpression, pickupWorkStates } from './courierPickupState.js';
+import { adminDeliveryActionExpression, courierPickupStateExpression, pickupWorkStates } from './courierPickupState.js';
 
 // Read-only list facts. This pipeline also drives shortcut counts before pagination.
 export const ADMIN_LIST_WORK = ['needsAdmin', 'preparation', 'toInvoice', 'courierPickup', 'toDeliver', 'toFinalize'];
@@ -23,14 +23,15 @@ export const adminListWorkExpression = work => {
   if (work === 'preparation') return and(not(finalized), { $or: [
     { $eq: ['$status', 'Processing'] }, and(shipping, not(packed), not(held)),
   ] });
-  if (work === 'toDeliver') return { $in: ['$listAction', ['mark-out-for-delivery', 'mark-delivered']] };
-  return { $eq: ['$listAction', { toInvoice: 'create-invoice', toDeliver: 'mark-delivered', toFinalize: 'finalize-stock' }[work]] };
+  if (work === 'toDeliver') return { $in: ['$deliveryAction', ['handoff', 'receipt']] };
+  return { $eq: ['$listAction', { toInvoice: 'create-invoice', toFinalize: 'finalize-stock' }[work]] };
 };
 
 export function adminOrderListPipeline(filter = {}) {
   return [
     { $match: filter },
     { $project: { _id: 1, createdAt: 1, status: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
+    { $set: { deliveryAction: adminDeliveryActionExpression } },
     { $set: { _listHelpProducts: { $cond: [and(shipping, published, not(finalized)), { $setUnion: [
       { $map: { input: { $filter: { input: value('$packingHelp', []), as: 'request', cond: { $eq: [value('$$request.resolvedAt'), null] } } }, as: 'request', in: '$$request.product' } }, [],
     ] }, []] } } },

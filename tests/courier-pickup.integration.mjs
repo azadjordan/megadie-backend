@@ -96,6 +96,11 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
   assert.deepEqual((await courierQueue()).map(row => [row._id, row.courierPickupState]), [[order.id, 'needs_pickup'], [legacy.id, 'review_plan']]);
   assert.equal((await request('/orders/work-summary')).courierPickup, 2);
   assert.ok((await request('/orders?work=toInvoice')).some(row => row._id === order.id));
+  const deliveryWork = await request('/orders?work=toDeliver');
+  assert.ok(deliveryWork.some(row => row._id === company.id && row.deliveryAction === 'handoff'));
+  assert.ok(!deliveryWork.some(row => [order.id, legacy.id].includes(row._id)));
+  assert.equal((await read(order.id)).nextAction, 'arrange_pickup');
+  assert.equal((await read(legacy.id)).nextAction, 'choose_method');
 
   const retryAt = new Date();
   await dispatchCourierPickupNotifications({ now: retryAt, send: async () => false });
@@ -114,6 +119,8 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
   await save(order.id, book, { actor: worker, status: 403 });
   const booked = await save(order.id, book);
   assert.equal(booked.state, 'booked');
+  assert.equal(booked.nextAction, 'handoff');
+  assert.ok((await request('/orders?work=toDeliver')).some(row => row._id === order.id));
   assert.equal(booked.booking.bookedByName, 'Admin');
   await save(order.id, book, { actor: otherAdmin, status: 409 });
   assert.equal((await request('/orders/' + order.id, { actor: customer })).courierPickup, undefined);
@@ -154,7 +161,10 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
   await dispatchCourierPickupNotifications({ send });
   assert.equal(messages.length, 3);
 
-  await t.test('a signed-out mobile admin can open the alert, copy the message and confirm booking', { skip: !frontend }, async t => {
+  const noMethod = await create();
+  await pack(noMethod);
+
+  await t.test('the shared Delivery dialog takes an admin from an alert through booking, handoff and receipt', { skip: !frontend }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(() => browser.close());
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, permissions: ['clipboard-read', 'clipboard-write'] });
@@ -172,23 +182,50 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
     await page.getByLabel('Password', { exact: true }).fill('test-password');
     await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 
-    const dialog = page.getByRole('dialog', { name: 'Courier details' });
+    const dialog = page.getByRole('dialog', { name: 'Delivery', exact: true });
     await dialog.getByRole('heading', { name: 'Needs courier pickup' }).waitFor();
     await dialog.getByRole('button', { name: 'Copy courier message', exact: true }).click();
     assert.equal((await read(legacy.id)).state, 'needs_pickup');
     await dialog.getByLabel('Courier company').fill('Courier B');
     await dialog.getByRole('button', { name: 'Confirm pickup booked', exact: true }).click();
-    await dialog.getByRole('heading', { name: 'Awaiting courier pickup' }).waitFor();
-    await dialog.getByText(/Booked by Admin/).waitFor();
+    await dialog.getByRole('heading', { name: 'Confirm handoff' }).waitFor();
+    await dialog.getByLabel('Courier name').waitFor();
+    assert.equal(await dialog.getByLabel('Courier name').inputValue(), 'Courier B');
+    assert.equal((await request('/orders/' + legacy.id + '/movement')).isOut, false);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Courier pickup 1', exact: true }).waitFor();
+
+    const unplanned = page.getByRole('article', { name: 'Order ' + noMethod.number, exact: true });
+    await unplanned.getByRole('button', { name: 'Choose delivery method', exact: true }).click();
+    await dialog.getByRole('radio', { name: 'Company delivery', exact: true }).check();
+    await dialog.getByRole('button', { name: 'Save delivery method', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Confirm handoff' }).waitFor();
+    assert.equal((await read(noMethod.id)).plan, 'company');
+    assert.equal(await page.getByRole('dialog').count(), 1);
+    assert.equal(new URL(page.url()).pathname, '/admin/orders');
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await page.getByRole('button', { name: 'Courier pickup 0', exact: true }).waitFor();
-    assert.equal((await read(legacy.id)).booking.courierName, 'Courier B');
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole('button', { name: /^All orders/ }).click();
     const bookedRow = page.getByRole('row').filter({ hasText: legacy.number });
     await bookedRow.getByText('Awaiting courier pickup', { exact: true }).waitFor();
     await bookedRow.getByText('Courier B', { exact: true }).waitFor();
+    await bookedRow.getByRole('button', { name: 'Confirm handoff', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Confirm receipt', exact: true }).waitFor();
+    const departed = await request('/orders/' + legacy.id + '/movement');
+    assert.equal(departed.isOut, true);
+    assert.equal(departed.movement.handler, 'Courier B');
+    await dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Delivery history', exact: true }).waitFor();
+    assert.equal((await request('/orders/' + legacy.id)).status, 'Delivered');
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+
+    await page.goto(frontend + '/admin/orders/' + legacy.id);
+    await page.getByRole('button', { name: 'Delivery history', exact: true }).click();
+    await dialog.getByRole('heading', { name: 'Delivery history', exact: true }).waitFor();
+    assert.equal(new URL(page.url()).pathname, '/admin/orders/' + legacy.id);
     assert.deepEqual(errors, []);
   });
 });

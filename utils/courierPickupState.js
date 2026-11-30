@@ -42,5 +42,21 @@ export const courierPickupStateExpression = { $switch: { branches: [
   { case: { $and: [ready, absent('$pickupPlan')] }, then: 'review_plan' },
 ], default: '' } };
 
+const shipping = { $eq: ['$status', 'Shipping'] };
+const held = { $and: [exists('$deliveryMovement.departedAt'), absent('$deliveryMovement.slotsReturnedAt')] };
+const readyForHandoff = { $and: [shipping, absent('$stockFinalizedAt'), { $eq: ['$allocationStatus', 'Allocated'] }] };
+
+// Used by the admin order list, its delivery queue, and the order opened by
+// either the admin or the Telegram link. Movement still validates live stock.
+export const adminDeliveryActionExpression = { $switch: { branches: [
+  { case: { $eq: ['$courierPickupState', 'review_booking'] }, then: 'review_booking' },
+  { case: { $in: ['$status', ['Delivered', 'Cancelled']] }, then: 'history' },
+  { case: { $and: [shipping, absent('$stockFinalizedAt'), held, absent('$deliveryMovement.returnedAt')] }, then: 'receipt' },
+  { case: { $eq: ['$courierPickupState', 'review_plan'] }, then: 'choose_method' },
+  { case: { $eq: ['$courierPickupState', 'needs_pickup'] }, then: 'arrange_pickup' },
+  { case: { $and: [readyForHandoff, { $or: [exists('$packedAt'), held] }] }, then: 'handoff' },
+  { case: { $and: [readyForHandoff, absent('$packingSentAt')] }, then: 'manual_handoff' },
+], default: 'details' } };
+
 export const pickupWorkStates = ['needs_pickup', 'review_plan', 'review_booking'];
 export const pickupPlans = ['courier', 'company', 'collection'];

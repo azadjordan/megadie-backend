@@ -1,4 +1,3 @@
-import { openOrderTool } from './helpers/orderTools.mjs';
 // Browser API interception prevents any production/database access or OS clipboard writes.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -17,8 +16,15 @@ async function reviewMapIfNeeded(page) {
 }
 
 async function openLegacyPreparation(page) {
-  await page.getByRole("button", { name: "Send to worker" }).click();
+  await page.getByRole("button", { name: "Assign packing", exact: true }).click();
   await page.getByRole("button", { name: "Copy packing message instead", exact: true }).click();
+}
+
+async function openCourierDetails(page) {
+  await page.getByRole('button', { name: /^(Delivery|Delivery details|Delivery history|Confirm handoff|Confirm receipt)$/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delivery', exact: true });
+  await dialog.getByText('More delivery actions', { exact: true }).click();
+  await dialog.getByRole('button', { name: 'Courier message', exact: true }).click();
 }
 
 test("order delivery browser flow", { timeout: 120000 }, async (t) => {
@@ -98,6 +104,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
         return reply({ message: 'Order sent to worker.', data: packingSheet() });
       }
       if (path === `/orders/${id}` && method === "GET") return reply({ data: { ...state.order, customerLocation: { address: state.customer.address || "", googleMapsUrl: state.customer.deliveryGoogleMapsUrl || "" } } });
+      if (path === `/orders/${id}/movement` && method === "GET") return reply({ data: { version: 0, history: [], blockers: {} } });
       if (path === `/orders/${id}/fulfillment-sheet` && method === "GET") {
         if (state.failNextSheet) { state.failNextSheet = false; return reply({ message: "Could not refresh preparation details." }, 500); }
         return reply({ data: sheet() });
@@ -139,7 +146,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
 
   await t.test('courier dialog offers explicit default saving without changing assignments', async t => {
     const { page, state } = await fixture(t, { packed: true, mobile: true });
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     const dialog = page.getByRole('dialog');
     const checkbox = dialog.getByRole('checkbox', { name: /Also save this address and map for future orders/ });
     assert.equal(await checkbox.isChecked(), false);
@@ -164,7 +171,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   });
   await t.test('changing an address requires reviewing, replacing, or clearing its existing map', async t => {
     const { page, state } = await fixture(t);
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Address', { exact: true }).fill('Different building');
     const save = dialog.getByRole('button', { name: 'Save for this order', exact: true });
@@ -184,7 +191,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   await t.test('worker assignment shows the same visible location controls and sends the original default', async t => {
     const { page, state } = await fixture(t);
     state.workers = [{ _id: 'worker', name: 'Worker Ahmed' }];
-    await page.getByRole('button', { name: 'Send to worker', exact: true }).click();
+    await page.getByRole('button', { name: 'Assign packing', exact: true }).click();
     const dialog = page.getByRole('dialog');
     const checkbox = dialog.getByRole('checkbox', { name: /Also save this address and map for future orders/ });
     await checkbox.waitFor();
@@ -195,7 +202,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await checkbox.check();
     await dialog.screenshot({ path: '/tmp/megadie-worker-location.png' });
     const refreshedWorkers = page.waitForResponse(response => new URL(response.url()).pathname === '/api/packing/workers');
-    await dialog.getByRole('button', { name: 'Send to worker', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Assign packing', exact: true }).click();
     await refreshedWorkers;
     await dialog.getByText('Assigned to Worker Ahmed', { exact: true }).waitFor();
     const write = state.requests.find(r => r.path.endsWith('/send'));
@@ -414,7 +421,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   });
   await t.test("Courier edits are order-only and conflicting saves keep entered text", async (t) => {
     const { page, state } = await fixture(t);
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     await page.getByRole("dialog").waitFor();
     await page.getByLabel("Recipient name").fill("My unsaved contact");
     state.conflict = true;
@@ -425,7 +432,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Reload details" }).click();
     await page.waitForFunction(() => document.querySelector("#courier-contact-name")?.value === "Other admin");
-    await page.getByRole("dialog").getByRole("button", { name: "Copy", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Copy courier message", exact: true }).click();
     await page.waitForFunction(() => window.__copies.length === 1);
     const text = await page.evaluate(() => window.__copies[0]);
     assert.match(text, /Other admin/);
@@ -434,7 +441,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   });
   await t.test("incomplete order destination can be saved without filling blanks from the profile", async (t) => {
     const { page, state } = await fixture(t);
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     await page.getByRole("dialog").waitFor();
     await page.getByLabel("Google Maps location").fill("");
     await page.getByLabel("Address", { exact: true }).fill("");
@@ -443,7 +450,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await page.getByText("Delivery details saved for this order.").first().waitFor();
     assert.equal(state.order.resolvedDelivery.details.address, "");
     assert.equal(state.order.user.address, "LIVE-PROFILE-ADDRESS");
-    assert.equal(await page.getByRole("dialog").getByRole("button", { name: "Copy", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("dialog").getByRole("button", { name: "Copy courier message", exact: true }).isDisabled(), true);
     assert.equal(await page.evaluate(() => window.__copies.length), 0);
   });
   await t.test("existing customer editor saves optional contact defaults separately from account identity", async (t) => {
@@ -488,7 +495,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   await t.test("closed orders cannot initiate staff copying", async (t) => {
     for (const status of ["Delivered", "Cancelled"]) {
       const { page, state } = await fixture(t, { status });
-      assert.equal(await page.getByRole("button", { name: "Send to worker" }).count(), 0);
+      assert.equal(await page.getByRole("button", { name: "Assign packing", exact: true }).count(), 0);
       assert.equal(state.requests.filter((r) => r.path.endsWith("fulfillment-sheet")).length, 0);
     }
   });
@@ -619,7 +626,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
 
   for (const stage of ['packed', 'out', 'returned']) await t.test(`order-only delivery details can be saved while ${stage}`, async t => {
     const { page, state } = await fixture(t, { mobile: stage === 'out', packed: true, out: stage === 'out', returned: stage === 'returned' });
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     const dialog = page.getByRole('dialog');
     assert.equal(await dialog.getByLabel('Address', { exact: true }).isEditable(), true);
     const defaults = dialog.getByRole('link', { name: 'Edit client defaults', exact: true });
@@ -643,7 +650,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   });
   for (const status of ['Delivered', 'Cancelled']) await t.test(`${status} delivery details explain their read-only state`, async t => {
     const { page, state } = await fixture(t, { status });
-    await openOrderTool(page, 'Delivery / courier details');
+    await openCourierDetails(page);
     const dialog = page.getByRole('dialog');
     await dialog.getByText(`This order is ${status.toLowerCase()}. Its recorded delivery details are read-only.`, { exact: true }).waitFor();
     for (const label of ['Recipient name', 'Primary phone', 'Address', 'Google Maps location', 'Delivery notes']) assert.equal(await dialog.getByLabel(label, { exact: true }).isDisabled(), true);
