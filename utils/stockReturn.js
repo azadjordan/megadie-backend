@@ -108,18 +108,29 @@ function sourceView(row) {
     slot: row.slot?.label, reserved: row.qty, picked: row.pickedQty || 0 };
 }
 
+function packingIntake(order, active) {
+  const manual = !order.packingSentAt && !active.some(row => row.pickedQty > 0);
+  const out = deliveryIsOut(order);
+  const summary = packingSummary(order, active);
+  const fullyReserved = summary.totalItems > 0 && !summary.needsHelp;
+  const recordedComplete = !out && fullyReserved && summary.collectedItems === summary.totalItems &&
+    Boolean(order.packedAt || (order.deliveryMovement?.returnedAt && !order.deliveryMovement?.slotsReturnedAt));
+  return { manual, out, canUseReserved: manual && !out && fullyReserved, needsCustody: !recordedComplete };
+}
+
 export async function previewStockReturn(orderId) {
   const order = await Order.findById(orderId).select(selection).lean();
   if (!order) reject('Order not found.', 404);
   const rows = await allocatedRows(orderId);
+  const active = rows.filter(isReserved);
   const task = order.stockReturn?.task ? id(order.stockReturn.task) : '';
   const booked = activeBooking(order);
   return {
-    task, orderNumber: order.orderNumber, version: order.reservationRevision || 0, out: deliveryIsOut(order),
+    task, orderNumber: order.orderNumber, version: order.reservationRevision || 0,
     booking: booked ? order.courierBooking.courierName : '', worker: id(order.packingWorker) || deliveryWorkerId(order),
     reason: task ? '' : eligibility(order, rows),
-    rows: rows.filter(isReserved).map(sourceView),
-    manual: !order.packingSentAt && !rows.some(row => isReserved(row) && row.pickedQty > 0),
+    rows: active.map(sourceView),
+    ...packingIntake(order, active),
   };
 }
 
@@ -132,22 +143,27 @@ export async function startStockReturn(orderId, actor, body) {
     const rows = await allocatedRows(orderId, session);
     const reason = eligibility(order, rows);
     if (reason) reject(reason);
-    if (body.confirmedCustody !== true) reject('Confirm picking has stopped and you know who has the goods.', 400);
+    const active = rows.filter(isReserved);
+    const { manual, out, canUseReserved, needsCustody } = packingIntake(order, active);
+    const useReserved = body.useReservedQuantities === true;
+    if (useReserved && !canUseReserved) reject('Use the recorded or partial picked quantities for this order.');
+    if (!useReserved && needsCustody && body.confirmedCustody !== true) reject('Confirm picking has stopped and you know who has the goods.', 400);
     if (activeBooking(order)) reject('Cancel the courier pickup and clear its booking in Delivery before starting.');
     const custodyNote = checkedText(body.custodyNote);
-    if (deliveryIsOut(order) && (body.receivedWithDiscrepancy !== true || body.confirmedNoneInTransit !== true || !custodyNote)) {
+    if (out && (body.receivedWithDiscrepancy !== true || body.confirmedNoneInTransit !== true || !custodyNote)) {
       reject('Confirm the complete return to store, or record the received discrepancy after verifying the shipment is off the road.');
     }
-    if (body.receivedWithDiscrepancy && !deliveryIsOut(order)) reject('Reload to review the current delivery custody.');
+    if (body.receivedWithDiscrepancy && !out) reject('Reload to review the current delivery custody.');
     const worker = await getAssignee(body.assignee, admin, session);
     const stagingArea = checkedText(body.stagingArea, 100) || 'Returns area';
-    const active = rows.filter(isReserved);
-    const manual = !order.packingSentAt && !active.some(row => row.pickedQty > 0);
     const counts = body.manualCounts;
-    if (manual && (!counts || typeof counts !== 'object' || Array.isArray(counts) || Object.keys(counts).length !== active.length)) {
+    if (manual && !useReserved && (!counts || typeof counts !== 'object' || Array.isArray(counts) || Object.keys(counts).length !== active.length)) {
       reject('Verify the picked quantity for each reservation before assigning manual returns.', 400);
     }
-    const expectedCount = active.map(row => manual ? counts[id(row)] : row.pickedQty || 0);
+    const expectedCount = active.map(row => {
+      if (useReserved) return row.qty;
+      return manual ? counts[id(row)] : row.pickedQty || 0;
+    });
     if (expectedCount.some((qty, index) => !Number.isSafeInteger(qty) || qty < 0 || qty > active[index].qty)) {
       reject('Picked quantity must be within each original reservation.', 400);
     }
@@ -171,7 +187,9 @@ export async function startStockReturn(orderId, actor, body) {
       assignee: worker._id, assigneeName: worker.name, approvedBy: admin._id, approvedByName: admin.name,
       stagingArea, custodyNote, reservations, lines,
     });
-    record(task, admin, body.receivedWithDiscrepancy ? 'received_with_discrepancy' : 'authorized', { note: custodyNote });
+    record(task, admin, body.receivedWithDiscrepancy ? 'received_with_discrepancy' : 'authorized', {
+      note: useReserved ? 'Admin confirmed the complete carton is in store and was packed from the reserved slots.' : custodyNote,
+    });
     await task.save({ session });
     order.stockReturn = { task: task._id, ...returnSummary(task) };
     await order.save({ session });

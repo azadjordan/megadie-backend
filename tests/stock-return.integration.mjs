@@ -75,8 +75,11 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     return data.data ?? data;
   }
 
-  const slot = capacity => Slot.create({ store: 'AE1', unit: 'A', position: ++nextSlot, cbm: capacity });
-  async function fixture({ picked = [5, 2], dispatched = false, manual = false } = {}) {
+  const slot = capacity => {
+    const index = nextSlot++;
+    return Slot.create({ store: 'AE1', unit: String.fromCharCode(65 + Math.floor(index / 16)), position: index % 16 + 1, cbm: capacity });
+  };
+  async function fixture({ picked = [5, 2], dispatched = false, manual = false, packed = false } = {}) {
     const product = new mongoose.Types.ObjectId();
     await Product.collection.insertOne({ _id: product, name: 'Ribbon', sku: 'RIB-' + nextSlot, packingUnit: 'roll', cbm: 1 });
     const first = await slot(32), second = await slot(30), alternate = await slot(4);
@@ -87,6 +90,7 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     const order = await Order.create({ user: customer._id, status: 'Shipping', allocationStatus: 'Allocated',
       orderItems: [{ product, sku: 'RIB', qty: 20, unitPrice: 1 }],
       ...(manual ? {} : { packingWorker: packer._id, packingSentAt: new Date() }),
+      ...(packed ? { packedAt: new Date(), packedBy: packer._id } : {}),
       ...(dispatched ? { deliveryMovement: { departedAt: new Date(), method: 'company', handler: packer.name }, deliveryWorker: packer._id } : {}),
     });
     const a = await OrderAllocation.create({ order: order._id, product, slot: first._id, qty: 13, pickedQty: picked[0], by: admin._id });
@@ -185,6 +189,30 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     assert.equal((await OrderAllocation.findById(other.a._id)).pickedQty, 3);
   });
 
+  await t.test('a complete carton can be assigned without entering individual quantities', async () => {
+    const recorded = await fixture({ picked: [13, 7], packed: true });
+    const recordedPreview = await request(recorded.path);
+    assert.equal(recordedPreview.manual, false);
+    assert.equal(recordedPreview.needsCustody, false);
+    await start(recorded, { confirmedCustody: false, useReservedQuantities: true }, 409);
+    const returnFromPicks = await start(recorded, { confirmedCustody: false });
+    assert.deepEqual(returnFromPicks.lines.map(line => line.quantity), [13, 7]);
+
+    const manual = await fixture({ picked: [0, 0], manual: true });
+    await OrderAllocation.updateOne({ _id: manual.b._id }, { $set: { qty: 6 } });
+    assert.equal((await request(manual.path)).canUseReserved, false);
+    await start(manual, { confirmedCustody: false, useReservedQuantities: true }, 409);
+    assert.equal((await OrderAllocation.findById(manual.a._id)).pickedQty, 0);
+    await OrderAllocation.updateOne({ _id: manual.b._id }, { $set: { qty: 7 } });
+    assert.equal((await request(manual.path)).canUseReserved, true);
+
+    const returnFromReservations = await start(manual, { confirmedCustody: false, useReservedQuantities: true });
+    assert.deepEqual(returnFromReservations.lines.map(line => line.quantity), [13, 7]);
+    assert.deepEqual(returnFromReservations.lines.map(line => line.slotLabel), [manual.first.label, manual.second.label]);
+    assert.equal(await OrderAllocation.countDocuments({ order: manual.order._id }), 2);
+    assert.equal((await SlotItem.findOne({ slot: manual.first._id, product: manual.product })).qty, 18);
+  });
+
   await t.test('admin can resume only after a completed return and a fresh reservation is required', async () => {
     const f = await fixture({ picked: [2, 0] });
     const task = await start(f, { assignee: 'self' });
@@ -232,7 +260,7 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
   });
 
   await t.test('mobile admin assignment through worker completion and history', { skip: !frontend }, async t => {
-    const f = await fixture({ picked: [2, 0] });
+    const f = await fixture({ picked: [0, 0], manual: true });
     const browser = await chromium.launch({ headless: true });
     t.after(() => browser.close());
     async function pageFor(actor, path) {
@@ -254,15 +282,22 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     await owner.getByRole('button', { name: 'Start return to slots', exact: true }).click();
     const assign = owner.getByRole('dialog', { name: 'Assign return', exact: true });
     await assign.getByLabel('Return assigned to').selectOption(id(worker));
-    await assign.getByRole('checkbox', { name: /Picking has stopped/ }).check();
+    assert.equal(await assign.getByRole('spinbutton').count(), 0);
+    assert.equal(await assign.getByRole('checkbox', { name: /Picking has stopped/ }).count(), 0);
+    await assign.getByRole('button', { name: 'Only some items were picked' }).click();
+    assert.equal(await assign.getByRole('spinbutton').count(), 2);
+    assert.ok(await assign.getByRole('button', { name: 'Assign return', exact: true }).isDisabled());
+    await assign.getByRole('button', { name: 'Use all reserved quantities' }).click();
     await assign.getByRole('button', { name: 'Assign return', exact: true }).click();
     await owner.waitForURL('**/admin/returns/*');
     const employee = await pageFor(worker, '/packing');
     const card = employee.getByRole('article').filter({ hasText: f.order.orderNumber.split('-').at(-1) });
     await card.getByRole('link', { name: 'Start return' }).click();
-    await employee.getByRole('button', { name: 'Mark returned', exact: true }).click();
-    await employee.getByRole('button', { name: 'Undo', exact: true }).click();
-    await employee.getByRole('button', { name: 'Mark returned', exact: true }).click();
+    const firstSlot = employee.getByRole('region', { name: f.first.label, exact: true });
+    await firstSlot.getByRole('button', { name: 'Mark returned', exact: true }).click();
+    await firstSlot.getByRole('button', { name: 'Undo', exact: true }).click();
+    await firstSlot.getByRole('button', { name: 'Mark returned', exact: true }).click();
+    await employee.getByRole('region', { name: f.second.label, exact: true }).getByRole('button', { name: 'Mark returned', exact: true }).click();
     await employee.getByRole('button', { name: 'Finish return', exact: true }).click();
     await employee.getByRole('button', { name: 'Finish & release', exact: true }).click();
     await employee.getByRole('heading', { name: 'Return completed', exact: true }).waitFor();
