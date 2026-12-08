@@ -4,12 +4,17 @@ import { requireTrustedOrigin } from "../config/trustedOrigins.js";
 import * as delivery from '../controllers/workerDeliveryController.js';
 import * as work from '../controllers/workerWorkController.js';
 import * as activeWork from '../controllers/workerActiveWorkController.js';
+import * as stockReturn from '../controllers/stockReturnController.js';
 import { listPackingWorkers, listPackingOrders, readPackingOrder, publishPackingOrder, updatePackingOrder, checkPackingStockReport, removePackingAssignment } from "../controllers/packingController.js";
 
 const router = express.Router();
 router.use(protect, staff);
 router.get('/my-work', activeWork.list);
 router.get('/recent-work', work.list);
+router.get('/returns/recent', stockReturn.recent);
+router.get('/returns/slots', admin, stockReturn.slots);
+router.get('/returns/:id', stockReturn.read);
+router.post('/returns/:id', requireTrustedOrigin, stockReturn.change);
 router.get('/deliveries', delivery.list);
 router.get('/deliveries/:id', delivery.read);
 router.get('/deliveries/:id/workers', admin, delivery.choices);

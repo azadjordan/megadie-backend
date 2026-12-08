@@ -1,4 +1,5 @@
 import Slot from "../models/slotModel.js";
+import { ReservationError } from './orderReservations.js';
 
 export const computeFillPercent = (capacityCbm, occupiedCbm) => {
   const capacity = Number(capacityCbm) || 0;
@@ -16,7 +17,7 @@ export const applySlotOccupancyDelta = async (
   const delta = Number(deltaCbm) || 0;
   if (!delta) return null;
 
-  const slotQuery = Slot.findById(slotId).select("cbm occupiedCbm fillPercent");
+  const slotQuery = Slot.findById(slotId).select("cbm occupiedCbm fillPercent returnCapacityCbm");
   if (session) {
     slotQuery.session(session);
   }
@@ -27,6 +28,9 @@ export const applySlotOccupancyDelta = async (
 
   const current = Number(slot.occupiedCbm) || 0;
   const next = Math.max(0, current + delta);
+  if (delta > 0 && slot.returnCapacityCbm > 0 && next + slot.returnCapacityCbm > slot.cbm + 1e-8) {
+    throw new ReservationError("Space in this slot is held for a return. Choose another slot.");
+  }
   slot.occupiedCbm = next;
   slot.fillPercent = computeFillPercent(slot.cbm, next);
   await slot.save({ session });

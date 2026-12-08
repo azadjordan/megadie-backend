@@ -11,12 +11,15 @@ import { canMarkPacked, packingSummary } from './packingState.js';
 import { deliveryHoldsGoods, deliveryIsOut } from './deliveryMovementState.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { recordWorkerWork, voidWorkerWork } from './workerWork.js';
+import { stockReturnLockReason } from './stockReturnState.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
 const selection = '+reservationRevision +deliveryHistory +packingActivity';
 const deliveryOwners = new Map([['azad', 'Azad'], ['momani', 'Momani']]);
 
 export async function movementReadyReason(order, rows, session = null, snapshot = null) {
+  const returnLock = stockReturnLockReason(order);
+  if (returnLock) return returnLock;
   if (order.status !== 'Shipping') return 'Delivery updates require an order in preparation.';
   if (order.stockFinalizedAt || rows.some(r => r.status === 'Deducted')) return 'Stock has already been finalized. Review the order.';
   if (order.packingSentAt && (!order.packedAt || !canMarkPacked(order, rows))) return 'The worker must finish and mark this order Packed before delivery.';
@@ -90,6 +93,8 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       if (action === 'delivered' && !deliveryIsOut(order)) reject('Record Out for delivery before confirming customer receipt.');
       if (['delivered', 'returned'].includes(action) && deliveryIsOut(order) && order.deliveryMovement?.method !== 'company') reject('This delivery is being handled outside the worker delivery flow. Ask an admin to update it.');
     }
+    const returnLock = stockReturnLockReason(order);
+    if (returnLock) reject(returnLock);
     if ((order.status !== 'Shipping' && !(actor.isAdmin && action === 'corrected' && order.status === 'Delivered')) || order.stockFinalizedAt) reject('Only unfinished deliveries can be updated.');
     const now = new Date();
     let quoteDeleted = false;

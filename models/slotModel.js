@@ -47,6 +47,7 @@ const slotSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    returnCapacityCbm: { type: Number, min: 0, default: 0 },
     isActive: {
       type: Boolean,
       default: true,

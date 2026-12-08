@@ -40,11 +40,13 @@ import { notFound, errorHandler } from "./middleware/errorMiddleware.js";
 import { startPackingHelpNotifications } from "./utils/packingHelpNotifications.js";
 
 import { startCourierPickupNotifications } from './utils/courierPickupNotifications.js';
+import { startStockReturnNotifications } from './utils/stockReturnNotifications.js';
 
 // ✅ Initialize and connect to DB
 connectDB().then(() => {
   startPackingHelpNotifications();
   startCourierPickupNotifications();
+  startStockReturnNotifications();
 });
 
 const app = express();

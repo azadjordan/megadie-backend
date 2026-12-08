@@ -1,3 +1,5 @@
+import { returnOnHoldExpression } from './stockReturnState.js';
+
 const exists = field => ({ $ne: [{ $ifNull: [field, null] }, null] });
 const absent = field => ({ $not: [exists(field)] });
 
@@ -35,6 +37,7 @@ export const canKeepCourierBookingExpression = { $and: [ready, planned, booked] 
 // A returned carton uses the existing redelivery flow. A carton that was
 // reshelved and packed again can start a new courier pickup.
 export const courierPickupStateExpression = { $switch: { branches: [
+  { case: returnOnHoldExpression, then: '' },
   { case: { $and: [booked, awaitingDeparture, { $ne: ['$status', 'Delivered'] }] }, then: {
     $cond: [{ $and: [canKeepCourierBookingExpression, absent('$courierBooking.reviewRequiredAt')] }, 'booked', 'review_booking'],
   } },
@@ -49,6 +52,7 @@ const readyForHandoff = { $and: [shipping, absent('$stockFinalizedAt'), { $eq: [
 // Used by the admin order list, its delivery queue, and the order opened by
 // either the admin or the Telegram link. Movement still validates live stock.
 export const adminDeliveryActionExpression = { $switch: { branches: [
+  { case: returnOnHoldExpression, then: 'details' },
   { case: { $eq: ['$courierPickupState', 'review_booking'] }, then: 'review_booking' },
   { case: { $in: ['$status', ['Delivered', 'Cancelled']] }, then: 'history' },
   { case: { $and: [shipping, absent('$stockFinalizedAt'), held, absent('$deliveryMovement.returnedAt')] }, then: 'receipt' },

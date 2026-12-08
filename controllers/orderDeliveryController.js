@@ -46,18 +46,19 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
       ...deliveryRevisionFilter(revision),
       // Destination/contact edits do not change physical custody or stock.
       // Manual assignment edits still require goods in their original slots.
-      ...(changesAssignment ? { packingSentAt: null,
+      ...(changesAssignment ? { packingSentAt: null, 'stockReturn.task': null,
         $and: [{ $or: [{ "deliveryMovement.departedAt": null }, { "deliveryMovement.slotsReturnedAt": { $ne: null } }] }],
       } : {}),
     }, {
       $set: changes, $inc: { deliveryRevision: 1, reservationRevision: 1 },
     }, { new: true, runValidators: true, session }).select("+reservationRevision");
     if (!order) {
-      const current = await Order.findById(req.params.id).select("status packingSentAt deliveryMovement").session(session || null).lean();
+      const current = await Order.findById(req.params.id).select("status packingSentAt deliveryMovement stockReturn").session(session || null).lean();
       if (!current) { res.status(404); throw new Error("Order not found."); }
       res.status(409);
       if (!["Processing", "Shipping"].includes(current.status)) throw new Error(`This order is ${current.status.toLowerCase()}. Its recorded delivery details are read-only.`);
       if (changesAssignment && current.packingSentAt) throw new Error("Use the worker assignment controls to change this order's assignment.");
+      if (changesAssignment && current.stockReturn?.task) throw new Error("This order is paused for a return.");
       if (changesAssignment && current.deliveryMovement?.departedAt && !current.deliveryMovement?.slotsReturnedAt) throw new Error("Confirm the goods are back in their original slots before changing the assignment.");
       throw new Error("Delivery details changed. Reload details and review before saving.");
     }

@@ -178,6 +178,13 @@ const orderSchema = new mongoose.Schema(
     allocatedAt: { type: Date },
     stockFinalizedAt: { type: Date },
     reservationRevision: { type: Number, default: 0, select: false },
+    stockReturn: { type: new mongoose.Schema({
+      task: { type: mongoose.Schema.Types.ObjectId, ref: 'StockReturn' },
+      checked: Number,
+      total: Number,
+      issues: Number,
+      releasedAt: Date,
+    }, { _id: false }), default: undefined },
 
     clientToAdminNote: { type: String },
     adminToAdminNote:  { type: String },

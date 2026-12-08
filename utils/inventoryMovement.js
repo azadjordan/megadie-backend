@@ -8,7 +8,7 @@ export const getUnitCbm = (totalCbm, qty) => {
   return Math.max(0, t / q);
 };
 
-export const logInventoryMovement = async (payload, session = null) => {
+function normalizeMovement(payload) {
   if (!payload) return null;
 
   const data = { ...payload };
@@ -37,7 +37,18 @@ export const logInventoryMovement = async (payload, session = null) => {
     data.cbm = Math.max(0, data.unitCbm * qty);
   }
 
+  return data;
+}
+
+export const logInventoryMovement = async (payload, session = null) => {
+  const data = normalizeMovement(payload);
+  if (!data) return null;
   const options = session ? { session } : undefined;
   const [doc] = await InventoryMovement.create([data], options);
   return doc || null;
 };
+
+export async function logInventoryMovements(payloads, session) {
+  const movements = payloads.map(normalizeMovement).filter(Boolean);
+  if (movements.length) await InventoryMovement.insertMany(movements, { session });
+}

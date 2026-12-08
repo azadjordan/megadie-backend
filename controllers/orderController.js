@@ -1,4 +1,5 @@
 import { deliveryHoldsGoods, deliveryIsOut, deliveryStockLockReason } from "../utils/deliveryMovementState.js";
+import { stockReturnLockReason } from '../utils/stockReturnState.js';
 import mongoose from "mongoose";
 import { preserveWorkerWork } from '../utils/workerWork.js';
 import asyncHandler from "../middleware/asyncHandler.js";
@@ -173,6 +174,7 @@ const sanitizeOrderForClient = (order) => {
 
   // Strip top-level pricing
   delete o.totalPrice;
+  delete o.stockReturn;
   delete o.deliveryCharge;
   delete o.extraFee;
   delete o.assignedTo;
@@ -246,7 +248,7 @@ const formatProductLabel = (product) => {
 
 const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) => {
   const orderQuery = Order.findById(orderId).select(
-    "_id orderNumber status invoice quote stockFinalizedAt packingSentAt deliveryMovement orderItems.product orderItems.qty +reservationRevision"
+    "_id orderNumber status invoice quote stockFinalizedAt packingSentAt deliveryMovement stockReturn orderItems.product orderItems.qty +reservationRevision"
   );
   if (session) orderQuery.session(session);
   const order = await orderQuery.lean();
@@ -357,7 +359,9 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
   }
 
   const blockers = [];
-  if (deliveryIsOut(order)) blockers.push("Goods are out for delivery. Record their physical return before deleting this order.");
+  const returnLock = stockReturnLockReason(order, { closing: true });
+  if (returnLock) blockers.push(returnLock);
+  else if (deliveryIsOut(order)) blockers.push("Goods are out for delivery. Record their physical return before deleting this order.");
   if (reservedRows.some(row => !Number.isSafeInteger(row.pickedQty ?? 0) || (row.pickedQty || 0) < 0 || (row.pickedQty || 0) > qtyOf(row))) {
     blockers.push("A reserved allocation has an invalid picked quantity. Review packing progress before deleting.");
   }
@@ -483,7 +487,9 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
       mode: deductedQty > 0 ? "restore" : "release",
       stockFinalized,
       workerAssigned: Boolean(order.packingSentAt),
-      requiresPhysicalReturn: Boolean(order.packingSentAt) || deliveryHoldsGoods(order) || pickedQty > 0,
+      requiresPhysicalReturn: !order.stockReturn?.releasedAt && (Boolean(order.packingSentAt) || deliveryHoldsGoods(order) || pickedQty > 0),
+      returnTask: order.stockReturn?.task || null,
+      returnReleased: Boolean(order.stockReturn?.releasedAt),
       pickedQty,
       returnRows,
       reservedQty,
@@ -1195,12 +1201,13 @@ export const cancelOrderAndCleanup = asyncHandler(async (req, res) => {
         throw new Error("Order not found.");
       }
 
-      if (deliveryStockLockReason(order)) { res.status(409); throw new Error(deliveryStockLockReason(order)); }
+      const stockLock = deliveryStockLockReason(order, { closing: true });
+      if (stockLock) { res.status(409); throw new Error(stockLock); }
       if (order.stockFinalizedAt) {
         res.status(409);
         throw new Error("Stock finalized orders cannot be cancelled.");
       }
-      if (order.packingSentAt && req.body?.confirmedPhysicalReturn !== true) { res.status(409); throw new Error("Confirm that the worker has stopped picking and any collected goods are back in their original slots before cancelling this task."); }
+      if (order.packingSentAt && !order.stockReturn?.releasedAt && req.body?.confirmedPhysicalReturn !== true) { res.status(409); throw new Error("Confirm that the worker has stopped picking and any collected goods are back in their original slots before cancelling this task."); }
 
       const allocations = await OrderAllocation.find({ order: orderId })
         .select("product slot qty status note pickedQty")
@@ -1449,6 +1456,7 @@ export const updateOrder = asyncHandler(async (req, res) => {
 
   if (prevStatus !== nextStatus) {
     changes.status = { from: prevStatus, to: nextStatus };
+    if (prevStatus === 'Cancelled' && nextStatus === 'Processing') order.stockReturn = undefined;
   }
 
   if (order.isModified("user")) {

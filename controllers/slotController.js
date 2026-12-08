@@ -5,6 +5,7 @@ import SlotItem from "../models/slotItemModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import { SLOT_UNITS } from "../constants.js";
 import { computeFillPercent } from "../utils/slotOccupancy.js";
+import { transaction, ReservationError } from '../utils/orderReservations.js';
 
 /* =========================
    GET /api/slots
@@ -211,33 +212,36 @@ export const createSlot = asyncHandler(async (req, res) => {
    ========================= */
 export const updateSlot = asyncHandler(async (req, res) => {
   const { store, unit, position, cbm, isActive, notes } = req.body || {};
-  const slot = await Slot.findById(req.params.id);
-  if (!slot) {
-    res.status(404);
-    throw new Error("Slot not found.");
-  }
+  const { updated, changes } = await transaction(async session => {
+    const slot = await Slot.findById(req.params.id).session(session);
+    if (!slot) throw new ReservationError('Slot not found.', 404);
 
-  const changes = {};
-  if (typeof store !== "undefined" && store.trim() !== slot.store) {
-    changes.store = { from: slot.store, to: store.trim() }; slot.store = store.trim();
-  }
-  if (typeof unit !== "undefined" && unit.trim() !== slot.unit) {
-    changes.unit = { from: slot.unit, to: unit.trim() }; slot.unit = unit.trim();
-  }
-  if (typeof position !== "undefined" && Number(position) !== slot.position) {
-    changes.position = { from: slot.position, to: Number(position) }; slot.position = Number(position);
-  }
-  if (typeof cbm !== "undefined" && Number(cbm) !== slot.cbm) {
-    changes.cbm = { from: slot.cbm, to: Number(cbm) }; slot.cbm = Number(cbm);
-  }
-  if (typeof isActive !== "undefined" && !!isActive !== slot.isActive) {
-    changes.isActive = { from: slot.isActive, to: !!isActive }; slot.isActive = !!isActive;
-  }
-  if (typeof notes !== "undefined" && notes !== slot.notes) {
-    changes.notes = { from: slot.notes, to: notes }; slot.notes = notes?.trim();
-  }
+    const changes = {};
+    if (typeof store !== "undefined" && store.trim() !== slot.store) {
+      changes.store = { from: slot.store, to: store.trim() }; slot.store = store.trim();
+    }
+    if (typeof unit !== "undefined" && unit.trim() !== slot.unit) {
+      changes.unit = { from: slot.unit, to: unit.trim() }; slot.unit = unit.trim();
+    }
+    if (typeof position !== "undefined" && Number(position) !== slot.position) {
+      changes.position = { from: slot.position, to: Number(position) }; slot.position = Number(position);
+    }
+    if (typeof cbm !== "undefined" && Number(cbm) !== slot.cbm) {
+      changes.cbm = { from: slot.cbm, to: Number(cbm) }; slot.cbm = Number(cbm);
+    }
+    if (typeof isActive !== "undefined" && !!isActive !== slot.isActive) {
+      changes.isActive = { from: slot.isActive, to: !!isActive }; slot.isActive = !!isActive;
+    }
+    if (typeof notes !== "undefined" && notes !== slot.notes) {
+      changes.notes = { from: slot.notes, to: notes }; slot.notes = notes?.trim();
+    }
 
-  const updated = await slot.save();
+    if (slot.returnCapacityCbm > 0 && Object.keys(changes).some(key => ['cbm', 'store', 'unit', 'position', 'isActive'].includes(key))) {
+      throw new ReservationError('This slot has space held for a return. Resolve that task before changing the location.');
+    }
+    const updated = await slot.save({ session });
+    return { updated, changes };
+  });
   const changedKeys = Object.keys(changes);
   const message = changedKeys.length
     ? `Slot updated successfully (${changedKeys.join(", ")}).`
@@ -251,16 +255,16 @@ export const updateSlot = asyncHandler(async (req, res) => {
    Private/Admin
    ========================= */
 export const deleteSlot = asyncHandler(async (req, res) => {
-  const slot = await Slot.findById(req.params.id);
-  if (!slot) {
-    res.status(404);
-    throw new Error("Slot not found.");
-  }
-  if (await OrderAllocation.exists({ slot: slot._id, $or: [{ status: "Reserved" }, { status: { $exists: false } }] })) {
-    res.status(409);
-    throw new Error("This slot is reserved for orders. Resolve its reservations and collected stock before deleting it.");
-  }
-  await slot.deleteOne();
+  const slot = await transaction(async session => {
+    const slot = await Slot.findById(req.params.id).session(session);
+    if (!slot) throw new ReservationError('Slot not found.', 404);
+    if (slot.returnCapacityCbm > 0) throw new ReservationError('This slot has space held for a return.');
+    if (await OrderAllocation.exists({ slot: slot._id, $or: [{ status: "Reserved" }, { status: { $exists: false } }] }).session(session)) {
+      throw new ReservationError("This slot is reserved for orders. Resolve its reservations and collected stock before deleting it.");
+    }
+    await slot.deleteOne({ session });
+    return slot;
+  });
   res.status(200).json({ success: true, message: `Slot '${slot.label}' deleted successfully.`, slotId: slot._id });
 });
 

@@ -9,6 +9,7 @@ import { canReadDelivery, deliveryWorkerId, deliveryWorkerFilter, setDeliveryWor
 import { getOrderMovement } from './orderMovement.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { getWorkerWorkOrder } from './workerWork.js';
+import { stockReturnLockReason } from './stockReturnState.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
 const workerInfo = user => user ? { id: id(user), name: user.name, enabled: Boolean(user.isWorker) } : null;
@@ -82,7 +83,7 @@ export async function deliveryTaskView(order, actor, readMovementReason = async 
 }
 
 export async function listDeliveryTasks(actor, query = {}) {
-  const filter = { status: 'Shipping', ...(actor.isAdmin ? {} : deliveryWorkerFilter(actor._id)) };
+  const filter = { status: 'Shipping', 'stockReturn.task': null, ...(actor.isAdmin ? {} : deliveryWorkerFilter(actor._id)) };
   const limit = 12;
   const total = await Order.countDocuments(filter);
   const page = Math.min(Math.max(1, Math.min(10000, parseInt(query.page, 10) || 1)), Math.max(1, Math.ceil(total / limit)));
@@ -98,6 +99,7 @@ export async function listDeliveryTasks(actor, query = {}) {
 export async function deliveryWorkerChoices(orderId, actor) {
   if (!actor?.isAdmin) reject('Only admins can manage delivery assignments.', 403);
   const order = await load(orderId, actor);
+  if (stockReturnLockReason(order)) reject(stockReturnLockReason(order));
   if (order.status !== 'Shipping' || order.stockFinalizedAt) reject('Delivery assignments can be changed only on unfinished orders.');
   return User.find({ isWorker: true }).select('_id name').sort({ name: 1, _id: 1 }).lean();
 }
@@ -112,6 +114,7 @@ export async function assignDeliveryWorker({ orderId, actor, workerId, expectedR
     const revision = expectedRevision === 0 ? { $or: [{ reservationRevision: 0 }, { reservationRevision: { $exists: false } }] } : { reservationRevision: expectedRevision };
     const order = await Order.findOneAndUpdate({ _id: orderId, ...revision }, { $inc: { reservationRevision: 1 } }, { new: true, session }).select('+deliveryHistory');
     if (!order) reject('The assignment changed. Reload delivery details before saving.');
+    if (stockReturnLockReason(order)) reject(stockReturnLockReason(order));
     if (order.status !== 'Shipping' || order.stockFinalizedAt) reject('Delivery assignments can be changed only on unfinished orders.');
     const out = deliveryIsOut(order);
     if (out && (confirmedHandover !== true || !workerId)) reject('Confirm delivery responsibility has transferred to the selected worker.', 400);

@@ -12,13 +12,13 @@ export const deliveryWorkerFilter = workerId => ({ $or: [
 ] });
 
 // Live access follows unfinished responsibility, not the historical packer.
-export const activeWorkerOrderFilter = workerId => ({ status: 'Shipping', $or: [
+export const activeWorkerOrderFilter = workerId => ({ status: 'Shipping', 'stockReturn.task': null, $or: [
   { packingWorker: workerId, packingSentAt: { $ne: null }, packedAt: null,
     $or: [{ 'deliveryMovement.departedAt': null }, { 'deliveryMovement.returnedAt': { $ne: null } }, { 'deliveryMovement.slotsReturnedAt': { $ne: null } }] },
   deliveryWorkerFilter(workerId),
 ] });
 
-export const hasActiveWorkerWork = (order, workerId) => Boolean(id(workerId) && order?.status === 'Shipping' &&
+export const hasActiveWorkerWork = (order, workerId) => Boolean(id(workerId) && order?.status === 'Shipping' && !order.stockReturn?.task &&
   (deliveryWorkerId(order) === id(workerId) || (order.packingSentAt && id(order.packingWorker) === id(workerId) && !order.packedAt && !deliveryIsOut(order))));
 
 // Used by both explicit assignments and the initial pack-and-deliver shortcut.

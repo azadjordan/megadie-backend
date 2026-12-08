@@ -9,6 +9,7 @@ import { buildCartonLabel } from './orderDelivery.js';
 import { getPackingView } from './orderPacking.js';
 import { deliveryTaskView } from './workerDelivery.js';
 import { movementReadyReason } from './orderMovement.js';
+import { activeReturnCards } from './stockReturn.js';
 
 // Presentation only: never stored as an additional order status.
 export function activeWorkCard(order, actor, packing, delivery) {
@@ -72,7 +73,7 @@ export async function listActiveWorkerWork(actor, query = {}) {
     SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive').sort({ qty: 1, createdAt: -1, _id: 1 }).lean(),
     OrderAllocation.find({ product: { $in: products }, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }).select('order product slot qty').lean(),
   ]) : [[], []];
-  const cards = await Promise.all(orders.map(async order => {
+  const normalCards = await Promise.all(orders.map(async order => {
     const productIds = new Set(order.orderItems.map(item => id(item.product)));
     const snapshot = { order, rows: rows.filter(row => id(row.order) === id(order)), stock: stock.filter(row => productIds.has(id(row.product))), reservations: reservations.filter(row => productIds.has(id(row.product))) };
     const packing = order.packingSentAt && id(order.packingWorker) === id(actor) && !order.packedAt && !deliveryIsOut(order)
@@ -82,6 +83,7 @@ export async function listActiveWorkerWork(actor, query = {}) {
     })) : null;
     return activeWorkCard(order, actor, packing, delivery);
   }));
+  const cards = [...await activeReturnCards(actor), ...normalCards];
   const groups = Object.fromEntries(['todo', 'waiting'].map(key => {
     const matching = cards.filter(card => card?.group === key), limit = 12;
     const page = Math.min(Number(query[`${key}Page`]) || 1, Math.max(1, Math.ceil(matching.length / limit)));

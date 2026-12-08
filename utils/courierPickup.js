@@ -50,6 +50,7 @@ export async function updateCourierPickup({ orderId, actor, action, plan, courie
     const order = await Order.findOneAndUpdate({ _id: orderId, ...revision }, { $inc: { reservationRevision: 1 } }, { new: true, session })
       .select('+deliveryHistory +courierBooking');
     if (!order) throw new ReservationError('Pickup details changed. Reload before saving.');
+    if (order.stockReturn?.task) throw new ReservationError('This order is paused for a return.');
     const { state, canKeepBooking } = await readCourierPickup(orderId, session);
     if (action === 'plan') {
       if (order.status !== 'Shipping' || order.stockFinalizedAt || (order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt)) {

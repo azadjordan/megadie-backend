@@ -513,7 +513,7 @@ export const correctSlotItemCount = asyncHandler(async (req, res) => {
   try {
     await session.withTransaction(async () => {
       const slot = await Slot.findById(slotId)
-        .select("_id label cbm")
+        .select("_id label cbm returnCapacityCbm")
         .session(session);
       if (!slot) {
         res.status(404);
@@ -527,6 +527,10 @@ export const correctSlotItemCount = asyncHandler(async (req, res) => {
 
       const previousQty = Number(item?.qty || 0);
       const previousCbm = Number(item?.cbm || 0);
+      if (slot.returnCapacityCbm > 0) {
+        res.status(409);
+        throw new Error("This slot has space held for a return. Finish or resolve that task before correcting the shelf count.");
+      }
       const reservedQty = await getReservedQty(slotId, productId, session);
       const pickedRows = await OrderAllocation.find({ product: productId, slot: slotId, pickedQty: { $gt: 0 }, $or: [{ status: "Reserved" }, { status: { $exists: false } }] }).select("pickedQty").session(session).lean();
       const pendingPicked = pickedRows.reduce((sum, row) => sum + row.pickedQty, 0);
