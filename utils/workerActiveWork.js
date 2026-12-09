@@ -27,6 +27,7 @@ export function activeWorkCard(order, actor, packing, delivery) {
   if (card.kind === 'packing') {
     if (!packing || packing.scope) return null;
     card.summary = packing.summary;
+    card.workerEvidenceEnabled = packing.workerEvidenceEnabled;
     card.needsHelp = Boolean(packing.summary.needsHelp || packing.helpRequestedItems || packing.problems.length);
     const canPick = packing.items.some(product => product.allocations.some(row => row.canPick && row.qty > row.pickedQty && !row.problemQty));
     const canReplace = !order.stockFinalizedAt && !deliveryStockLockReason(order) && packing.items.some(product => product.allocations.some(row => isReserved(row) && row.problemQty > 0 && product.alternatives.some(slot => slot.slotId !== row.slotId && slot.availableQty > 0)));
@@ -42,7 +43,7 @@ export function activeWorkCard(order, actor, packing, delivery) {
   if (card.kind === 'delivery') {
     if (!delivery || delivery.scope) return null;
     // An allowlist keeps list cards free of prices, history and item records.
-    for (const key of ['status', 'deliveryState', 'worker', 'delivery', 'canDepart', 'canDeliver', 'canReturn', 'readyReason', 'manualPreparation']) card[key] = delivery[key];
+    for (const key of ['status', 'deliveryState', 'worker', 'delivery', 'canDepart', 'canDeliver', 'canReturn', 'readyReason', 'manualPreparation', 'workerEvidenceEnabled']) card[key] = delivery[key];
     if (delivery.canDepart || delivery.canDeliver) {
       card.group = 'todo';
       card.nextAction = delivery.canDeliver ? 'delivered' : 'departed';

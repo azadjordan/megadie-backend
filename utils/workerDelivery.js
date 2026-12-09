@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
 import Order from '../models/orderModel.js';
 import User from '../models/userModel.js';
 import { transaction, ReservationError } from './orderReservations.js';
@@ -74,6 +75,7 @@ export async function deliveryTaskView(order, actor, readMovementReason = async 
     // selected in the order movement dialog, where no worker is required.
     canDepart: active && !out && Boolean(driverId) && !readyReason && (actor.isAdmin || assigned),
     canDeliver: active && out && canHandle,
+    workerEvidenceEnabled: !actor.isAdmin && workerEvidenceEnabled(),
     canReturn: active && out && canHandle,
     canCorrect: Boolean(actor.isAdmin && !order.stockFinalizedAt && (out || order.status === 'Delivered')),
     readyReason: canSeeDestination || !driverId ? readyReason : '',

@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import WorkerWork from '../models/workerWorkModel.js';
+import { WorkerEvidence } from '../models/workerEvidenceModel.js';
 import Order from '../models/orderModel.js';
 import User from '../models/userModel.js';
 import Product from '../models/productModel.js';
@@ -26,13 +27,14 @@ async function snapshot(order, session, historical = false) {
   };
 }
 
-export async function recordWorkerWork({ order, type, worker, actor, event, session }) {
+export async function recordWorkerWork({ order, type, worker, actor, event, session, evidenceMode }) {
   if (!worker) return; // Manual preparation/customer collection is not worker credit.
   const sourceKey = `${id(order)}:${type}:${id(event)}`;
   await WorkerWork.updateOne({ sourceKey }, { $setOnInsert: {
     ...await snapshot(order, session), type, worker: id(worker), actor: id(actor),
-    completedAt: event.at, sourceKey, active: true,
+    completedAt: event.at, sourceKey, active: true, ...(evidenceMode ? { evidenceMode } : {}),
   } }, { upsert: true, session });
+  return sourceKey;
 }
 
 // Older packing logs did not capture the responsible worker separately from the
@@ -95,7 +97,7 @@ async function receiptsFor({ worker, start, end, orderId, session = null }) {
   return records;
 }
 
-function groupRecords(records, admin = false, now = new Date()) {
+function groupRecords(records, admin = false, now = new Date(), expiredPhotos) {
   const groups = new Map();
   for (const row of [...records].sort((a, b) => +new Date(b.completedAt) - +new Date(a.completedAt))) {
     const key = id(row.order);
@@ -107,7 +109,9 @@ function groupRecords(records, admin = false, now = new Date()) {
     const card = groups.get(key);
     card.version = Math.max(card.version, row.orderRevision || 0);
     if (card.work.some(work => work.type === row.type)) continue;
+    const evidenceMode = expiredPhotos?.has(row.sourceKey) ? 'expired' : row.evidenceMode;
     card.work.push({ type: row.type, completedAt: row.completedAt, active: row.active,
+      ...(evidenceMode ? { evidenceMode } : {}),
       ...(row.voidReason ? { voidReason: row.voidReason } : {}),
       ...(admin ? { confirmedBy: id(row.actor), legacy: Boolean(row.legacy) } : { expiresAt: workerWorkExpiresAt(row.completedAt) }),
     });
@@ -141,7 +145,11 @@ export async function listWorkerWork(actor, query = {}, now = new Date()) {
   if (!window) reject('Choose Today, Yesterday or Last 7 days.');
   if (query.page && !/^[1-9]\d{0,4}$/.test(query.page)) reject('Invalid work page.');
   const records = await receiptsFor({ worker, ...window });
-  const cards = groupRecords(records, actor.isAdmin, now);
+  const photoSources = actor.isAdmin ? records.filter(row => row.evidenceMode === 'photos').map(row => row.sourceKey) : [];
+  const expiredPhotos = photoSources.length ? new Set(await WorkerEvidence.distinct('sourceKey', {
+    sourceKey: { $in: photoSources }, expiresAt: { $lte: now },
+  })) : undefined;
+  const cards = groupRecords(records, actor.isAdmin, now, expiredPhotos);
   // Monthly aggregates never extend the worker's detailed-history access.
   const monthStart = dubaiMonthStart(now);
   const monthlyRecords = await receiptsFor({ worker, start: monthStart, end: new Date(+now + 1) });
@@ -192,6 +200,6 @@ export async function packingHandoffSummary(order, session, delivery = null) {
     deliveryState: order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt ? (order.deliveryMovement.returnedAt ? 'returned' : order.deliveryMovement.method) : null,
     ...readOnlyPackingFields(facts.items),
     totalItems: facts.items.length, totalUnits: facts.items.reduce((sum, item) => sum + item.qty, 0),
-    work: [{ type: 'packed', active: true, completedAt: order.packedAt }],
+    work: [{ type: 'packed', active: true, completedAt: order.packedAt, ...(receipt?.evidenceMode ? { evidenceMode: receipt.evidenceMode } : {}) }],
   };
 }

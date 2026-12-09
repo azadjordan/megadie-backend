@@ -18,6 +18,8 @@ import { logInventoryMovement } from "./inventoryMovement.js";
 import { orderItemsLockReason } from "./orderItemChanges.js";
 import { activePackingHelp, resolvePackingHelp } from "./packingHelpState.js";
 import { getWorkerWorkOrder, packingHandoffSummary, preserveWorkerWork, recordWorkerWork, voidWorkerWork } from './workerWork.js';
+import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
+import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
 
 const validId = value => typeof value === "string" && mongoose.isValidObjectId(value);
 const active = { $or: [{ status: "Reserved" }, { status: { $exists: false } }] };
@@ -133,6 +135,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     deliveryState: deliveryStockLockReason(order) ? (order.deliveryMovement?.returnedAt ? "returned" : order.deliveryMovement?.method === "courier" ? "courier" : "company") : null,
     summary, items: [...products.values()], problems,
     canPack: !problems.length && packingReadyToFinish(order, rows),
+    workerEvidenceEnabled: !actor.isAdmin && workerEvidenceEnabled(),
     ...(actor.isAdmin ? { customerId: id(order.user), pickupPlan: order.pickupPlan || '', deliveryWorker: (order.deliveryWorker === undefined ? (order.preparationMode === 'prepare_deliver' ? order.packingWorker : null) : order.deliveryWorker) ? { id: deliveryWorkerId(order), name: (order.deliveryWorker || order.packingWorker)?.name, enabled: Boolean((order.deliveryWorker || order.packingWorker)?.isWorker) } : null, reports, reportsVersion: order.packingReportsRevision || 0, stockChecksPending: reports.filter(report => !report.checkedAt).length, activity: history, editItemsLockReason: await orderItemsLockReason(order, session), hasInvoice, invoiceId: id(billingReference), sendLockReason: deliveryStockLockReason(order), reopenLockReason: deliveryStockLockReason(order), unassignLockReason: packingUnassignLockReason(order, rows), deliveryDetails: delivery.details || {}, customerLocation: getCustomerLocation(order.user), deliverySavedToOrder: delivery.savedToOrder } : {}),
   };
 }
@@ -221,10 +224,14 @@ export async function unassignPacking({ orderId, actor, expectedRevision, expect
   });
 }
 
-export async function changePacking({ orderId, actor, expectedRevision, action, allocationId, pickedQty, note, confirmedReturn, slotId, qty }) {
+export async function changePacking({ orderId, actor, expectedRevision, action, allocationId, pickedQty, note, confirmedReturn, slotId, qty, evidence }) {
   if (expectedRevision === undefined) throw new ReservationError("Reload current packing progress before saving.", 400);
   return transaction(async session => {
     const current = await lockActor(actor, session);
+    const proof = action === 'packed' ? completionEvidence(evidence, current) : null;
+    if (proof && await findCompletedEvidence({ orderId, stage: 'packed', actor: current, proof, session })) {
+      return getPackingView(orderId, current, session);
+    }
     // Check assignment before state/version errors so another worker cannot
     // discover a closed order's details by attempting a write against its id.
     if (!current.isAdmin && !await Order.exists({ _id: orderId, packingWorker: current._id, packingSentAt: { $ne: null } }).session(session)) throw new ReservationError("This packing task is no longer assigned to you.", 403);
@@ -241,7 +248,9 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       order.packedAt = new Date(); order.packedBy = current._id;
       activity(order, current, "PACKED");
       order.packingActivity.at(-1).at = order.packedAt;
-      await recordWorkerWork({ order, type: 'packed', worker: order.packingWorker, actor: current, event: order.packingActivity.at(-1), session });
+      const sourceKey = await recordWorkerWork({ order, type: 'packed', worker: order.packingWorker, actor: current,
+        event: order.packingActivity.at(-1), session, evidenceMode: proof?.mode });
+      await saveCompletionEvidence({ order, stage: 'packed', actor: current, sourceKey, completedAt: order.packedAt, expectedRevision, proof, session });
     } else {
       if (!validId(allocationId)) throw new ReservationError("Invalid reservation.", 400);
       const row = await OrderAllocation.findOne({ _id: allocationId, order: orderId, ...active }).session(session);

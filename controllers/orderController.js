@@ -11,6 +11,7 @@ import Product from "../models/productModel.js";
 import SlotItem from "../models/slotItemModel.js";
 import User from "../models/userModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
+import WorkerWork from '../models/workerWorkModel.js';
 import { logInventoryMovement } from "../utils/inventoryMovement.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { getAvailabilityTotalsByProduct } from "../utils/quoteAvailability.js";
@@ -833,11 +834,17 @@ export const getOrderById = asyncHandler(async (req, res) => {
 
   // Admin sees full order (unchanged). Owner sees sanitized order (no pricing).
   const payload = isAdmin ? order.toObject() : sanitizeOrderForClient(order);
-  if (isAdmin) payload.stockChecksPending = (await packingStockCheckCounts([order._id])).get(String(order._id)) || 0;
   payload.resolvedDelivery = resolveOrderDelivery(order);
   if (isAdmin) {
+    const [stockChecks, courierPickup, workerWork] = await Promise.all([
+      packingStockCheckCounts([order._id]),
+      readCourierPickup(order._id),
+      WorkerWork.exists({ order: order._id }),
+    ]);
+    payload.stockChecksPending = stockChecks.get(String(order._id)) || 0;
     payload.customerLocation = getCustomerLocation(order.user);
-    payload.courierPickup = await readCourierPickup(order._id);
+    payload.courierPickup = courierPickup;
+    payload.hasWorkerWork = Boolean(workerWork);
   }
 
   res.status(200).json({

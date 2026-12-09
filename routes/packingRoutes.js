@@ -5,12 +5,24 @@ import * as delivery from '../controllers/workerDeliveryController.js';
 import * as work from '../controllers/workerWorkController.js';
 import * as activeWork from '../controllers/workerActiveWorkController.js';
 import * as stockReturn from '../controllers/stockReturnController.js';
+import * as evidence from '../controllers/workerEvidenceController.js';
+import { PHOTO_UPLOAD_LIMIT } from '../utils/workerEvidenceStorage.js';
 import { listPackingWorkers, listPackingOrders, readPackingOrder, publishPackingOrder, updatePackingOrder, checkPackingStockReport, removePackingAssignment } from "../controllers/packingController.js";
 
 const router = express.Router();
 router.use(protect, staff);
 router.get('/my-work', activeWork.list);
 router.get('/recent-work', work.list);
+router.get('/evidence/history', admin, evidence.readOrderEvidence);
+router.get('/evidence/photos/:photoId', admin, evidence.readWorkerPhoto);
+router.get('/evidence/:orderId/:stage/:attemptId', evidence.readEvidenceAttempt);
+const rawPhoto = express.raw({ type: 'application/octet-stream', limit: PHOTO_UPLOAD_LIMIT });
+router.post('/evidence/:orderId/:stage/:attemptId', requireTrustedOrigin, (req, res, next) => {
+  rawPhoto(req, res, error => {
+    if (error?.status === 413) return res.status(413).json({ message: 'Choose a photo of up to 12 MB.' });
+    next(error);
+  });
+}, evidence.uploadEvidence);
 router.get('/returns/recent', stockReturn.recent);
 router.get('/returns/slots', admin, stockReturn.slots);
 router.get('/returns/:id', stockReturn.read);

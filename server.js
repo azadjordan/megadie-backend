@@ -41,12 +41,14 @@ import { startPackingHelpNotifications } from "./utils/packingHelpNotifications.
 
 import { startCourierPickupNotifications } from './utils/courierPickupNotifications.js';
 import { startStockReturnNotifications } from './utils/stockReturnNotifications.js';
+import { startWorkerEvidenceCleanup } from './utils/workerEvidence.js';
 
 // ✅ Initialize and connect to DB
 connectDB().then(() => {
   startPackingHelpNotifications();
   startCourierPickupNotifications();
   startStockReturnNotifications();
+  startWorkerEvidenceCleanup();
 });
 
 const app = express();

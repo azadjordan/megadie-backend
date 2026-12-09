@@ -12,6 +12,7 @@ import { deliveryHoldsGoods, deliveryIsOut } from './deliveryMovementState.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { recordWorkerWork, voidWorkerWork } from './workerWork.js';
 import { stockReturnLockReason } from './stockReturnState.js';
+import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
 const selection = '+reservationRevision +deliveryHistory +packingActivity';
@@ -78,6 +79,8 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     const currentActor = await User.findOneAndUpdate({ _id: actor._id, $or: [{ isAdmin: true }, { isWorker: true }] }, { $inc: { staffRevision: 1 } }, { new: true, session });
     if (!currentActor) reject('Your worker access changed. Sign in again.', 403);
     actor = currentActor;
+    const proof = action === 'delivered' ? completionEvidence(body.evidence, actor) : null;
+    if (proof && await findCompletedEvidence({ orderId, stage: 'delivered', actor, proof, session })) return;
     const filter = { _id: orderId };
     if (expectedRevision === 0) filter.$or = [{ reservationRevision: 0 }, { reservationRevision: { $exists: false } }];
     else if (expectedRevision !== undefined) filter.reservationRevision = expectedRevision;
@@ -199,7 +202,9 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     const eventAction = method === 'collection' && action === 'delivered' ? 'collected' : action;
     order.deliveryHistory.push({ action: eventAction, method, handler, worker: deliveryWorkerId(order) || undefined, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
     if (eventAction === 'delivered' && method === 'company') {
-      await recordWorkerWork({ order, type: 'delivered', worker: deliveryWorkerId(order), actor, event: order.deliveryHistory.at(-1), session });
+      const sourceKey = await recordWorkerWork({ order, type: 'delivered', worker: deliveryWorkerId(order), actor,
+        event: order.deliveryHistory.at(-1), session, evidenceMode: proof?.mode });
+      await saveCompletionEvidence({ order, stage: 'delivered', actor, sourceKey, completedAt: now, expectedRevision, proof, session });
     }
     await order.save({ session });
     if (order.pickupPlan) await syncCourierPickupAlert(orderId, session);

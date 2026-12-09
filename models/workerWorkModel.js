@@ -10,6 +10,7 @@ const schema = new mongoose.Schema({
   completedAt: { type: Date, required: true },
   sourceKey: { type: String, required: true, unique: true },
   legacy: { type: Boolean, default: false },
+  evidenceMode: { type: String, enum: ['photos', 'unavailable'] },
   orderRevision: { type: Number, default: 0 },
   orderNumber: { type: String, required: true },
   customerName: { type: String, required: true },
@@ -20,5 +21,7 @@ const schema = new mongoose.Schema({
   voidReason: { type: String, enum: ['reopened', 'delivery_corrected', 'reshelved'] },
 }, { timestamps: true });
 schema.index({ worker: 1, completedAt: -1 });
+schema.index({ order: 1, completedAt: -1 });
+schema.index({ orderNumber: 1, completedAt: -1 });
 schema.index({ order: 1, type: 1 }, { unique: true, partialFilterExpression: { active: true } });
 export default mongoose.model('WorkerWork', schema);
