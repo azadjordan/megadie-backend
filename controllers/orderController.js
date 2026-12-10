@@ -416,7 +416,7 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
 
   const actions = [];
   if (pickedQty > 0) {
-    actions.push(`Record the confirmed return of ${pickedQty} picked unit${pickedQty === 1 ? "" : "s"} to their original slots`);
+    actions.push(`Record your confirmation that ${pickedQty} unit${pickedQty === 1 ? "" : "s"} marked as picked are in their original slots`);
   }
   if (deductedQty > 0) {
     actions.push(`Restore ${deductedQty} unit${deductedQty === 1 ? "" : "s"} to original slots`);
@@ -709,7 +709,7 @@ export const deleteOrder = asyncHandler(async (req, res) => {
             allocation: allocation._id,
             qty: qtyValue,
             actor: req.user?._id || null,
-            note: returned ? `Order deleted after admin confirmed ${returned} picked units returned to their original slot.` : allocation.note || undefined,
+            note: returned ? `Order deleted after admin verified that the ${returned} units recorded as picked were in their original slot.` : allocation.note || undefined,
             meta: { reason: "ORDER_DELETED", orderNumber: order.orderNumber, physicalReturnConfirmed: req.body?.confirmedPhysicalReturn === true, returnedPickedQty: returned, ...(allocation.note ? { allocationNote: allocation.note } : {}) },
           },
           session

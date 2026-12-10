@@ -117,7 +117,7 @@ test("real worker picking, packing and admin confirmed-return deletion against a
   await adminPage.getByRole("button", { name: "Sign in", exact: true }).click();
   await openOrderTool(adminPage, 'Delete order');
   const dialog = adminPage.getByRole("dialog", { name: "Delete Order", exact: true });
-  await dialog.getByText("Picked goods to return", { exact: true }).waitFor();
+  await dialog.getByText("Items recorded as picked", { exact: true }).waitFor();
   await dialog.getByRole("checkbox").check();
   await dialog.getByLabel('Type ' + order.orderNumber + ' to confirm', { exact: true }).fill(order.orderNumber);
   await dialog.getByRole("button", { name: "Delete Order", exact: true }).click();

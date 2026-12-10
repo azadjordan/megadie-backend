@@ -178,7 +178,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
         const p = rebuild().items[0], blockers = state.deleteBlockers || [];
         return reply({ data: { allowed: !blockers.length, blockers, confirmText: state.task.orderNumber,
           order: { id: orderId, orderNumber: state.task.orderNumber, status: state.task.status, version: state.task.version },
-          stock: { requiresPhysicalReturn: Boolean(state.task.sentAt), reservedQty: p.reservedQty, deductedQty: 0, pickedQty: p.pickedQty,
+          stock: { requiresPhysicalReturn: Boolean(state.task.sentAt), reservedQty: p.reservedQty, deductedQty: 0, pickedQty: p.pickedQty, returnTask: state.returnTask,
             returnRows: p.allocations.filter(row => row.pickedQty > 0).map(row => ({ allocationId: row.allocationId, sku: p.sku, productName: p.name, slotLabel: row.slot, qty: row.pickedQty, unit: p.unit })),
           }, allocations: { total: p.allocations.length }, invoice: { exists: false }, payments: { count: 0 },
           actions: ["Record confirmed picked-stock returns", "Release reservations", "Delete order"], warnings: [],
@@ -1140,18 +1140,21 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     assert.equal(state.writes.length, 1);
   });
 
-  await t.test("picked reserved orders keep a visible delete action and require both confirmations on mobile", async t => {
+  await t.test("a packed order can be deleted directly after verifying all slots on mobile", async t => {
     const { page, state } = await fixture(t, { admin: true, mobile: true });
-    state.task.items[0].allocations[0].pickedQty = 6;
+    state.task.items[0].allocations[0].pickedQty = 10;
+    state.task.packedAt = "2026-11-11T09:00:00.000Z";
+    state.task.packedBy = state.task.worker.name;
     await page.goto(`${origin}/admin/orders`);
     await openOrderTool(page, 'Delete order');
     const dialog = page.getByRole("dialog", { name: "Delete Order", exact: true });
     const submit = dialog.getByRole("button", { name: "Delete Order", exact: true });
-    await dialog.getByText("Picked goods to return", { exact: true }).waitFor();
+    await dialog.getByText("Items recorded as picked", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Start return to slots", exact: true }).waitFor();
     const bounds = await submit.boundingBox();
     assert.ok(bounds && bounds.y + bounds.height <= 850, "Delete action stays inside the mobile viewport");
     assert.equal(await submit.isDisabled(), true);
-    await dialog.getByLabel("The worker has stopped picking, and all collected goods are physically in their original slots.", { exact: true }).check();
+    await dialog.getByLabel("I’ve verified that all items are in their original slots and picking has stopped.", { exact: true }).check();
     assert.equal(await submit.isVisible(), true);
     assert.equal(await submit.isDisabled(), true);
     await dialog.getByLabel(/^Type ORD-TEST-9E7D51 to confirm/).fill(state.task.orderNumber);
@@ -1196,6 +1199,23 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     assert.equal(await dialog.getByRole("button", { name: "Delete Order", exact: true }).isVisible(), true);
     assert.equal(await dialog.getByRole("button", { name: "Delete Order", exact: true }).isDisabled(), true);
     assert.equal(await dialog.getByRole("checkbox").count(), 0);
+    assert.equal(state.writes.length, 0);
+  });
+  await t.test("an active return still blocks deletion and links to the return task", async t => {
+    const { page, state } = await fixture(t, { admin: true });
+    state.task.items[0].allocations[0].pickedQty = 6;
+    state.returnTask = "500000000000000000000001";
+    state.deleteBlockers = ["A return to slots is in progress. Open the return task before changing this order."];
+    await page.goto(`${origin}/admin/orders`);
+    await openOrderTool(page, 'Delete order');
+    const dialog = page.getByRole("dialog", { name: "Delete Order", exact: true });
+    const view = dialog.getByRole("button", { name: "View return", exact: true });
+    await view.waitFor();
+    assert.equal(await dialog.getByRole("button", { name: "Delete Order", exact: true }).isDisabled(), true);
+    assert.equal(await dialog.getByRole("checkbox").count(), 0);
+    assert.equal(await dialog.getByRole("textbox").count(), 0);
+    await view.click();
+    await page.waitForURL(`**/admin/returns/${state.returnTask}`);
     assert.equal(state.writes.length, 0);
   });
   await t.test("a lost delete response cannot be submitted again before checking saved state", async t => {
