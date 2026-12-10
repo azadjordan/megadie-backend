@@ -3,12 +3,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 
-const origin = 'http://localhost:5173', orderId = '100000000000000000000001';
-test('recent work expires while offline and saved summaries contain no operational controls', { timeout: 60000 }, async t => {
+const origin = process.env.PACKING_TEST_ORIGIN || 'http://localhost:5173';
+const orderId = '100000000000000000000001';
+
+async function setVisibility(page, visibility) {
+  await page.evaluate(value => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  }, visibility);
+}
+
+async function resumeAfter(page, minutes) {
+  await setVisibility(page, 'hidden');
+  const now = await page.evaluate(() => Date.now());
+  await page.clock.setSystemTime(now + minutes * 60 * 1000);
+  await setVisibility(page, 'visible');
+}
+
+test('worker active and recent work views', { timeout: 60000 }, async t => {
   const browser = await chromium.launch({ headless: true }); t.after(() => browser.close());
-  async function fixture(t, width = 320, { aged = false } = {}) {
+  async function fixture(t, width = 320, { aged = false, daytime = false, readyToPack = false } = {}) {
     const context = await browser.newContext({ viewport: { width, height: 850 } }); t.after(() => context.close());
-    const now = new Date('2026-11-20T19:59:50Z').getTime(), expiresAt = aged ? '2026-11-20T20:00:00Z' : '2026-11-22T20:00:00Z';
+    const now = new Date(daytime ? '2026-11-20T08:00:00Z' : '2026-11-20T19:59:50Z').getTime();
+    const expiresAt = aged ? '2026-11-20T20:00:00Z' : '2026-11-22T20:00:00Z';
     const midnight = '2026-11-20T20:00:00Z';
     const profile = { _id: '200000000000000000000001', name: 'Worker', email: 'worker@test.invalid', isWorker: true, isAdmin: false, approvalStatus: 'Approved' };
     const metadata = { sessionId: 'fixture-work-session', sessionExpiresAt: now + 1800000, sessionAbsoluteExpiresAt: now + 28800000, sessionServerTime: now };
@@ -16,7 +33,7 @@ test('recent work expires while offline and saved summaries contain no operation
       totalItems: 1, totalUnits: 10, items: [{ sku: 'RIB-TEST', name: 'Ribbon', qty: 10, unit: '100yd Roll', allocations: [], alternatives: [] }],
       work: [{ type: 'delivered', completedAt: aged ? '2026-11-18T10:00:00Z' : '2026-11-20T10:00:00Z', active: true, expiresAt }],
     };
-    const state = { offline: false, denied: false, writes: [], unexpected: [] };
+    const state = { offline: false, denied: false, todo: 0, waiting: 0, failWork: false, holdWork: null, writes: [], unexpected: [] };
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
       if (!url.pathname.startsWith('/api/')) return url.origin === origin ? route.continue() : route.abort();
@@ -32,7 +49,22 @@ test('recent work expires while offline and saved summaries contain no operation
       if (path === '/packing/deliveries') return reply({ data: [], pagination: { page: 1, total: 0, hasNext: false } });
       if (state.offline) return route.abort('failed');
       if (state.denied) return reply({ message: 'History expired or access changed.' }, 403);
+      if (path === '/packing/my-work') {
+        const { todo, waiting, failWork } = state;
+        if (state.holdWork) await state.holdWork;
+        if (failWork) return reply({ message: 'Could not load work.' }, 503);
+        return reply({ groups: Object.fromEntries(Object.entries({ todo, waiting }).map(([group, total]) => {
+          const page = Math.min(Number(url.searchParams.get(group + 'Page')) || 1, Math.max(1, Math.ceil(total / 12)));
+          const data = Array.from({ length: Math.min(12, Math.max(0, total - (page - 1) * 12)) }, (_, index) => ({
+            group, kind: 'packing', orderId: readyToPack ? orderId : `${group}-${page}-${index}`, orderNumber: `ORD-${index}`, customerName: 'Assigned job',
+            nextAction: readyToPack ? 'packed' : 'start_packing', workerEvidenceEnabled: readyToPack,
+          }));
+          return [group, { data, pagination: { total, page, hasNext: page * 12 < total } }];
+        })) });
+      }
+      if (path === '/packing/returns/recent') return reply({ data: [], pagination: { page: 1, total: 0, pages: 1 } });
       if (path === '/packing/recent-work') return reply({ data: [card], counts: { packed: 0, delivered: 1 }, pagination: { page: 1, total: 1, hasNext: false }, checkedAt: new Date(now), refreshAt: midnight, monthly: { month: '2026-11', delivered: 15 } });
+      if (readyToPack && path === `/packing/orders/${orderId}`) return reply({ data: { ...card, canPack: true } });
       if (path === `/packing/orders/${orderId}` || path === `/packing/deliveries/${orderId}`) return reply({ data: { ...card, scope: 'recent-work', status: 'Delivered', deliveryState: 'delivered', delivery: null } });
       state.unexpected.push(path); return reply({ message: 'Unexpected API' }, 500);
     });
@@ -40,6 +72,119 @@ test('recent work expires while offline and saved summaries contain no operation
     await page.clock.install({ time: new Date(now) });
     return { page, state };
   }
+
+  await t.test('the badge uses the full actionable count and live updates leave visible history open', async t => {
+    const { page, state } = await fixture(t, 320, { daytime: true });
+    state.todo = 13;
+    state.waiting = 2;
+    await page.goto(origin + '/packing?tab=recent&todoPage=2');
+    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    await activeTab.getByText('13', { exact: true }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    state.todo = 3;
+    await page.clock.fastForward(11 * 60 * 1000);
+    await activeTab.getByText('3', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+    assert.deepEqual(state.writes, []);
+  });
+
+  await t.test('a short break keeps history open and a long break opens refreshed active work', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true });
+    await page.goto(origin + '/packing?tab=recent');
+    await page.getByRole('heading', { name: 'Grand Printing', exact: true }).waitFor();
+    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    state.todo = 1;
+    await resumeAfter(page, 2);
+    await activeTab.getByText('1', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+
+    state.todo = 2;
+    await resumeAfter(page, 10);
+    await page.waitForURL(origin + '/packing');
+    await activeTab.getByText('2', { exact: true }).waitFor();
+    assert.equal(await activeTab.getAttribute('aria-current'), 'page');
+    assert.ok(await activeTab.evaluate(tab => tab === document.activeElement));
+    assert.deepEqual(state.writes, []);
+  });
+
+  await t.test('a long break leaves history open when work is waiting or the refresh fails', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true });
+    state.todo = 1;
+    state.waiting = 2;
+    await page.goto(origin + '/packing?tab=recent');
+    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    const recentTab = page.getByRole('button', { name: 'Recent work', exact: true });
+    await activeTab.getByText('1', { exact: true }).waitFor();
+    state.failWork = true;
+    await resumeAfter(page, 10);
+    await activeTab.getByText('1', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await recentTab.getAttribute('aria-current'), 'page');
+
+    state.failWork = false;
+    state.todo = 0;
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/packing/my-work');
+    await resumeAfter(page, 10);
+    const response = await refreshed;
+    assert.equal(response.status(), 200);
+    assert.equal((await response.json()).groups.todo.pagination.total, 0);
+    await activeTab.getByText('1', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await recentTab.getAttribute('aria-current'), 'page');
+    assert.equal(await activeTab.getAttribute('aria-describedby'), null);
+  });
+
+  await t.test('a worker who starts using history during the refresh keeps their place', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true });
+    state.todo = 1;
+    await page.goto(origin + '/packing?tab=recent');
+    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    await activeTab.getByText('1', { exact: true }).waitFor();
+    let release;
+    state.holdWork = new Promise(resolve => { release = resolve; });
+    t.after(release);
+    state.todo = 2;
+    const requested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/packing/my-work');
+    await resumeAfter(page, 10);
+    await requested;
+    await page.getByRole('button', { name: 'Yesterday', exact: true }).click();
+    release();
+    await activeTab.getByText('2', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+  });
+
+  await t.test('resuming checks for work again if an earlier request was still pending', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true });
+    state.todo = 1;
+    await page.goto(origin + '/packing?tab=recent');
+    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    await activeTab.getByText('1', { exact: true }).waitFor();
+    state.todo = 0;
+    let release;
+    state.holdWork = new Promise(resolve => { release = resolve; });
+    t.after(release);
+    const requested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/packing/my-work');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await requested;
+    state.todo = 2;
+    await resumeAfter(page, 10);
+    state.holdWork = null;
+    release();
+    await page.waitForURL(origin + '/packing');
+    await activeTab.getByText('2', { exact: true }).waitFor();
+  });
+
+  await t.test('returning after a long break keeps the packing proof draft open', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true, readyToPack: true });
+    state.todo = 1;
+    await page.goto(origin + '/packing');
+    await page.getByRole('button', { name: 'Mark packed', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Mark packed', exact: true });
+    const note = dialog.getByRole('textbox', { name: 'Note (optional)' });
+    await note.fill('Two cartons staged for pickup.');
+    await resumeAfter(page, 10);
+    assert.equal(await note.inputValue(), 'Two cartons staged for pickup.');
+    assert.ok(await dialog.isVisible());
+    assert.deepEqual(state.writes, []);
+  });
 
   await t.test('daily history and totals clear at Dubai midnight even if refresh fails', async t => {
     const { page, state } = await fixture(t);

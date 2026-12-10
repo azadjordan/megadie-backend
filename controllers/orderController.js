@@ -12,6 +12,7 @@ import SlotItem from "../models/slotItemModel.js";
 import User from "../models/userModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import WorkerWork from '../models/workerWorkModel.js';
+import { packingEvidenceModes } from '../utils/workerEvidence.js';
 import { logInventoryMovement } from "../utils/inventoryMovement.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { getAvailabilityTotalsByProduct } from "../utils/quoteAvailability.js";
@@ -1040,14 +1041,23 @@ export const getOrders = asyncHandler(async (req, res) => {
 
   const totalPages = Math.max(Math.ceil(total / limit), 1);
 
-  const stockCheckCounts = await packingStockCheckCounts(orders.map(order => order._id));
+  const [stockCheckCounts, ordersWithWorkerWork, packingProof] = await Promise.all([
+    packingStockCheckCounts(pageIds),
+    pageIds.length ? WorkerWork.distinct('order', { order: { $in: pageIds } }) : [],
+    packingEvidenceModes(orders.filter(order => order.packedAt).map(order => order._id)),
+  ]);
+  const workerWorkOrderIds = new Set(ordersWithWorkerWork.map(String));
 
   res.status(200).json({
     success: true,
     message: "Orders retrieved successfully.",
     data: orders.map(order => {
-      const row = facts.get(String(order._id));
-      return { ...order, ...row, stockChecksPending: stockCheckCounts.get(String(order._id)) || 0,
+      const id = String(order._id);
+      const row = facts.get(id);
+      const packedByWorker = order.packedAt && order.packingSentAt && order.packedBy && String(order.packedBy) === String(order.packingWorker);
+      const packingEvidenceMode = packingProof.get(id) || (packedByWorker ? 'none' : undefined);
+      return { ...order, ...row, stockChecksPending: stockCheckCounts.get(id) || 0,
+        hasWorkerWork: workerWorkOrderIds.has(id), ...(packingEvidenceMode && { packingEvidenceMode }),
         ...(row?.courierPickupState === 'needs_pickup' ? { pickupMissingDetails: resolveOrderDelivery(order).missingFields.length > 0 } : {}),
       };
     }),

@@ -97,6 +97,24 @@ export async function evidenceAttemptStatus({ orderId, stage, attemptId, actor }
   return await WorkerWork.exists({ sourceKey: saved.sourceKey, active: true }) ? 'confirmed' : 'corrected';
 }
 
+function evidenceModeAt(proof, now) {
+  return proof?.mode === 'photos' && +proof.expiresAt <= now ? 'expired' : proof?.mode;
+}
+
+export async function packingEvidenceModes(orderIds) {
+  if (!orderIds.length) return new Map();
+  const rows = await WorkerWork.aggregate([
+    { $match: { order: { $in: orderIds }, type: 'packed', active: true, $expr: { $eq: ['$worker', '$actor'] } } },
+    { $lookup: {
+      from: WorkerEvidence.collection.name, localField: 'sourceKey', foreignField: 'sourceKey',
+      pipeline: [{ $project: { _id: 0, mode: 1, expiresAt: 1 } }], as: 'proof',
+    } },
+    { $project: { _id: 0, order: 1, proof: { $first: '$proof' } } },
+  ]);
+  const now = Date.now();
+  return new Map(rows.map(row => [String(row.order), evidenceModeAt(row.proof, now) || 'none']));
+}
+
 export async function getOrderEvidence({ orderId, orderNumber }) {
   const number = typeof orderNumber === 'string' ? orderNumber.trim().toUpperCase() : '';
   if (orderId ? !validId(orderId) : !number || number.length > 60) fail('Enter a valid order reference.');
@@ -109,11 +127,11 @@ export async function getOrderEvidence({ orderId, orderNumber }) {
   const now = Date.now();
   return { orderNumber: rows[0].orderNumber, events: rows.map(row => {
     const proof = byEvent.get(row.sourceKey);
-    const expired = proof?.mode === 'photos' && +proof.expiresAt <= now;
+    const mode = evidenceModeAt(proof, now);
     return {
       id: String(row._id), stage: row.type, worker: row.worker?.name || proof?.actorName || '',
       actor: row.actor?.name || proof?.actorName || '', completedAt: row.completedAt, active: row.active, voidReason: row.voidReason,
-      evidence: !proof ? null : { mode: expired ? 'expired' : proof.mode, note: proof.note, photos: expired ? [] : proof.photos.map(String) },
+      evidence: !proof ? null : { mode, note: proof.note, photos: mode === 'expired' ? [] : proof.photos.map(String) },
     };
   }) };
 }

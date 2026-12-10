@@ -83,6 +83,7 @@ test('photo evidence stays with the worker completion and expires independently'
     return { status: response.status, data: json ? await response.json() : Buffer.from(await response.arrayBuffer()), headers: response.headers };
   };
   const ok = (response, status = 200) => { assert.equal(response.status, status, JSON.stringify(response.data)); return response.data.data; };
+  const listRow = async order => ok(await api('/orders?search=' + encodeURIComponent(order.orderNumber))).find(row => row._id === order.id);
   const picture = await sharp({ create: { width: 32, height: 20, channels: 3, background: '#c79f60' } })
     .withMetadata({ exif: { IFD0: { Copyright: 'Private camera data' } } }).png().toBuffer();
   const batchDate = new Date();
@@ -104,6 +105,9 @@ test('photo evidence stays with the worker completion and expires independently'
 
   const courier = await fixture({ courier: true });
   assert.equal(ok(await api('/orders/' + courier.id)).hasWorkerWork, false);
+  const unpackedRow = await listRow(courier);
+  assert.equal(unpackedRow.hasWorkerWork, false);
+  assert.equal(unpackedRow.packingEvidenceMode, undefined);
   const packPath = '/packing/orders/' + courier.id + '/packed';
   const packAttempt = randomUUID();
   const packProof = { attemptId: packAttempt, mode: 'unavailable', note: ' Camera would not open. ', photos: [] };
@@ -124,6 +128,25 @@ test('photo evidence stays with the worker completion and expires independently'
   assert.match(sent[0], /Arrange courier pickup/);
   assert.equal(ok(await api('/packing/evidence/history?orderId=' + courier.id)).events[0].evidence.note, 'Camera would not open.');
   assert.equal((await api('/packing/evidence/history?orderId=' + courier.id, { actor: packer })).status, 403);
+  assert.equal((await listRow(courier)).packingEvidenceMode, 'unavailable');
+
+  const courierTaskPath = '/packing/orders/' + courier.id;
+  const courierVersion = ok(await api(courierTaskPath)).version;
+  const reopened = ok(await api(courierTaskPath + '/reopen', { method: 'POST', body: { expectedRevision: courierVersion } }));
+  assert.equal((await listRow(courier)).packingEvidenceMode, undefined);
+  process.env.WORKER_EVIDENCE_ENABLED = 'false';
+  try {
+    ok(await api(packPath, { actor: packer, method: 'POST', body: { expectedRevision: reopened.version } }));
+  } finally {
+    process.env.WORKER_EVIDENCE_ENABLED = 'true';
+  }
+  assert.equal((await listRow(courier)).packingEvidenceMode, 'none');
+
+  const adminPacked = await fixture();
+  ok(await api('/packing/orders/' + adminPacked.id + '/packed', { method: 'POST', body: { expectedRevision: 0 } }));
+  const adminPackedRow = await listRow(adminPacked);
+  assert.ok(adminPackedRow.packedAt);
+  assert.equal(adminPackedRow.packingEvidenceMode, undefined);
 
   const order = await fixture();
   const packingAttempt = randomUUID();
@@ -140,6 +163,11 @@ test('photo evidence stays with the worker completion and expires independently'
   const packedBody = { expectedRevision: 0, evidence: { attemptId: packingAttempt, mode: 'photos', note: 'Two cartons.', photos: [photoId] } };
   ok(await api('/packing/orders/' + order.id + '/packed', { actor: packer, method: 'POST', body: packedBody }));
   assert.equal(ok(await api('/orders/' + order.id)).hasWorkerWork, true);
+  const listedOrder = await listRow(order);
+  assert.equal(listedOrder.hasWorkerWork, true);
+  assert.equal(listedOrder.packingEvidenceMode, 'photos');
+  assert.ok(!JSON.stringify(listedOrder).includes('Two cartons.'));
+  assert.ok(!JSON.stringify(listedOrder).includes(photoId));
   const download = await api('/packing/evidence/photos/' + photoId);
   assert.equal(download.status, 200);
   assert.equal(download.headers.get('cache-control'), 'private, no-store');
@@ -186,6 +214,7 @@ test('photo evidence stays with the worker completion and expires independently'
   assert.equal((await api('/packing/evidence/photos/' + photoId)).status, 404);
   history = ok(await api('/packing/evidence/history?orderId=' + order.id));
   assert.deepEqual(history.events[1].evidence, { mode: 'expired', note: 'Two cartons.', photos: [] });
+  assert.equal((await listRow(order)).packingEvidenceMode, 'expired');
   const report = ok(await api('/packing/recent-work?workerId=' + packer.id));
   assert.equal(report.find(card => card.orderId === order.id).work[0].evidenceMode, 'expired');
   await Order.deleteOne({ _id: order._id });
@@ -311,6 +340,26 @@ test('photo evidence stays with the worker completion and expires independently'
     await evidence.getByText('Reception prohibits photography.').waitFor();
     await evidence.getByRole('button', { name: 'Back to delivery history' }).click();
     await adminPage.getByRole('dialog', { name: 'Delivery', exact: true }).getByRole('heading', { name: 'Delivery history' }).waitFor();
+
+    const list = '/admin/orders?status=Delivered&search=' + encodeURIComponent(handoff.orderNumber);
+    await adminPage.goto(browserOrigin + list);
+    await adminPage.getByRole('group', { name: 'Preparation', exact: true }).getByText('Photo attached', { exact: true }).waitFor();
+    const more = adminPage.getByRole('button', { name: `More actions for Customer · ${handoff.orderNumber}`, exact: true });
+    await more.click();
+    await adminPage.getByRole('menuitem', { name: 'Photos & notes', exact: true }).click();
+    await evidence.getByText('Cartons by the door.').waitFor();
+    await evidence.getByText('Reception prohibits photography.').waitFor();
+    await evidence.getByRole('img', { name: 'Worker completion photo 1' }).waitFor();
+    await adminPage.keyboard.press('Escape');
+    await evidence.waitFor({ state: 'hidden' });
+    assert.equal(adminPage.url(), browserOrigin + list);
+    assert.equal(await more.evaluate(button => button === document.activeElement), true);
+
+    await adminPage.setViewportSize({ width: 1440, height: 900 });
+    await adminPage.goto(browserOrigin + '/admin/orders?search=' + encodeURIComponent(pickup.orderNumber));
+    await adminPage.getByRole('table', { name: 'Admin orders' }).getByRole('group', { name: 'Preparation', exact: true })
+      .getByText('No photo · reason recorded', { exact: true }).waitFor();
+
     await adminPage.goto(browserOrigin + '/admin/orders/' + pickup.id);
     await adminPage.getByRole('button', { name: 'Arrange pickup', exact: true }).waitFor();
 
