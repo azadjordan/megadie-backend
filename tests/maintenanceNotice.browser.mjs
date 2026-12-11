@@ -47,6 +47,20 @@ try {
   const control = admin.locator('section[aria-labelledby="maintenance-notice-title"]');
   await admin.goto(origin + '/admin');
   await message.waitFor();
+  const main = admin.getByRole('main');
+  const requests = main.getByRole('link', { name: /^Requests to review/ });
+  const orders = main.getByRole('link', { name: /^Orders in progress/ });
+  const orderQueue = main.getByText('No orders need action.', { exact: true });
+  await orderQueue.waitFor();
+  for (const width of [1280, 390]) {
+    await admin.setViewportSize({ width, height: 720 });
+    for (const card of [requests, orders]) {
+      const box = await card.boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= 720, 'Priority cards should fit on the first screen');
+    }
+    assert.ok((await orderQueue.boundingBox()).y < (await control.boundingBox()).y, 'Maintenance controls should follow the work queues');
+  }
+  await admin.setViewportSize({ width: 1280, height: 720 });
   assert.equal(await message.inputValue(), defaultMessage);
   assert.equal(await message.getAttribute('maxlength'), '500');
   await message.fill(customMessage);
