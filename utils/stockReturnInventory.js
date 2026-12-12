@@ -7,6 +7,7 @@ import { lockStock, ReservationError } from './orderReservations.js';
 import { isReserved, reservationId as id } from './orderReservationPlan.js';
 import { applySlotOccupancyDelta } from './slotOccupancy.js';
 import { returnLineRemaining } from './stockReturnState.js';
+import { lockSlotWrites } from './slotWriteGuard.js';
 
 const reserved = { $or: [{ status: 'Reserved' }, { status: { $exists: false } }] };
 const adjustmentKinds = new Set(['lost', 'damaged']);
@@ -19,6 +20,7 @@ export async function holdReturnSpace(slotId, product, quantity, session) {
   const source = await Product.findById(product).select('cbm').session(session).lean();
   const volume = amount(source?.cbm) * quantity;
   if (!(volume > 0)) reject('This product needs a recorded size before assigning an alternate slot.');
+  await lockSlotWrites([slotId], session);
   const slot = await Slot.findOneAndUpdate({
     _id: slotId, isActive: { $ne: false },
     $expr: { $lte: [{ $add: [{ $ifNull: ['$occupiedCbm', 0] }, { $ifNull: ['$returnCapacityCbm', 0] }, volume] }, '$cbm'] },
@@ -36,6 +38,7 @@ export async function releaseReturnSpace(slotId, volume, session) {
 }
 
 export async function confirmReturnSlot(slotId, label, session) {
+  await lockSlotWrites([slotId], session);
   const slot = await Slot.findOne({ _id: slotId, isActive: { $ne: false }, label }).session(session).lean();
   if (!slot) reject('This slot is no longer available under its recorded label. Report the issue before placing items there.');
   return slot;
@@ -73,6 +76,7 @@ export async function postStockReturn(task, actor, session) {
   const placements = new Set(task.lines.flatMap(line => [
     ...(line.returned ? [id(line.slot)] : []), ...line.alternates.map(destination => id(destination.slot)),
   ]));
+  await lockSlotWrites([...task.reservations.map(row => row.slot), ...placements], session);
   const slots = new Map((await Slot.find({ _id: { $in: [...placements] } }).session(session).lean()).map(slot => [id(slot), slot]));
   const heldSpace = new Map();
   const change = (product, slot, delta) => {

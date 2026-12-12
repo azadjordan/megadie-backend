@@ -63,9 +63,9 @@ try{
    const moves=plan.map(r=>({_id:new mongoose.Types.ObjectId(),type:'ADJUST_IN',product:new mongoose.Types.ObjectId(r.productId),slot:new mongoose.Types.ObjectId(r.slotId),qty:r.csvQty,unitCbm:r.unitCbm,cbm:r.csvQty*r.unitCbm,note:'AE1 ribbon physical count import',meta:{batchId,csvHash:hash,sourceLines:r.sourceLines,source:'ribbon-stock-count'},eventAt:now,createdAt:now,updatedAt:now,__v:0}));
    await db.collection('slotitems').insertMany(items,{session,ordered:true});
    await db.collection('inventorymovements').insertMany(moves,{session,ordered:true});
-   const slotUpdates=affected.map(o=>{const slot=source.slots.find(s=>s.label===o.slot);return {updateOne:{filter:{_id:new mongoose.Types.ObjectId(id(slot._id)),occupiedCbm:slot.occupiedCbm},update:{$set:{occupiedCbm:o.proposedCbm,fillPercent:slot.cbm>0?o.proposedCbm/slot.cbm*100:0,updatedAt:now}}}};});
+   const slotUpdates=affected.map(o=>{const slot=source.slots.find(s=>s.label===o.slot);return {updateOne:{filter:{_id:new mongoose.Types.ObjectId(id(slot._id)),occupiedCbm:slot.occupiedCbm,makeSpaceJob:null},update:{$set:{occupiedCbm:o.proposedCbm,fillPercent:slot.cbm>0?o.proposedCbm/slot.cbm*100:0,updatedAt:now},$inc:{inventoryRevision:1}}}};});
    const slotResult=await db.collection('slots').bulkWrite(slotUpdates,{session,ordered:true});
-   if(slotResult.matchedCount!==affected.length)throw Error('One or more slot occupancies changed');
+   if(slotResult.matchedCount!==affected.length)throw Error('One or more slots changed or are held for a warehouse move');
   },{readConcern:{level:'snapshot'},writeConcern:{w:'majority'},readPreference:'primary'});}finally{await session.endSession();}
   report.committed=true;await fs.writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   const [items,moves]=await Promise.all([db.collection('slotitems').find({$or:plan.map(r=>({product:new mongoose.Types.ObjectId(r.productId),slot:new mongoose.Types.ObjectId(r.slotId)}))}).toArray(),db.collection('inventorymovements').find({'meta.batchId':batchId}).toArray()]);

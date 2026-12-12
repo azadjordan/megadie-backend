@@ -6,6 +6,7 @@ import OrderAllocation from "../models/orderAllocationModel.js";
 import { SLOT_UNITS } from "../constants.js";
 import { computeFillPercent } from "../utils/slotOccupancy.js";
 import { transaction, ReservationError } from '../utils/orderReservations.js';
+import { lockSlotWrites } from '../utils/slotWriteGuard.js';
 
 /* =========================
    GET /api/slots
@@ -122,7 +123,7 @@ export const rebuildSlotOccupancy = asyncHandler(async (req, res) => {
   const filter = {};
   if (store) filter.store = store;
 
-  const slots = await Slot.find(filter).select("_id cbm").lean();
+  const slots = await Slot.find(filter).select("_id cbm occupiedCbm makeSpaceJob +inventoryRevision").lean();
   if (!slots.length) {
     res.status(200).json({
       success: true,
@@ -141,25 +142,23 @@ export const rebuildSlotOccupancy = asyncHandler(async (req, res) => {
     occRows.map((row) => [String(row._id), row.occupiedCbm || 0])
   );
 
-  const updates = slots.map((slot) => {
+  const updates = slots.filter(slot => !slot.makeSpaceJob).map((slot) => {
     const occupied = occBySlot.get(String(slot._id)) || 0;
     const fillPercent = computeFillPercent(slot.cbm, occupied);
     return {
       updateOne: {
-        filter: { _id: slot._id },
-        update: { $set: { occupiedCbm: occupied, fillPercent } },
+        filter: { _id: slot._id, makeSpaceJob: null, inventoryRevision: slot.inventoryRevision ?? null },
+        update: { $set: { occupiedCbm: occupied, fillPercent }, $inc: { inventoryRevision: 1 } },
       },
     };
   });
 
-  if (updates.length) {
-    await Slot.bulkWrite(updates);
-  }
+  const updatedCount = updates.length ? (await Slot.bulkWrite(updates)).matchedCount : 0;
 
   res.status(200).json({
     success: true,
     message: "Slot occupancy rebuilt successfully.",
-    data: { updated: updates.length, store: store || null },
+    data: { updated: updatedCount, skipped: slots.length - updatedCount, store: store || null },
   });
 });
 
@@ -236,8 +235,9 @@ export const updateSlot = asyncHandler(async (req, res) => {
       changes.notes = { from: slot.notes, to: notes }; slot.notes = notes?.trim();
     }
 
-    if (slot.returnCapacityCbm > 0 && Object.keys(changes).some(key => ['cbm', 'store', 'unit', 'position', 'isActive'].includes(key))) {
-      throw new ReservationError('This slot has space held for a return. Resolve that task before changing the location.');
+    if (Object.keys(changes).some(key => ['cbm', 'store', 'unit', 'position', 'isActive'].includes(key))) {
+      await lockSlotWrites([slot._id], session);
+      if (slot.returnCapacityCbm > 0) throw new ReservationError('This slot has space held for a return. Resolve that task before changing the location.');
     }
     const updated = await slot.save({ session });
     return { updated, changes };
@@ -256,12 +256,17 @@ export const updateSlot = asyncHandler(async (req, res) => {
    ========================= */
 export const deleteSlot = asyncHandler(async (req, res) => {
   const slot = await transaction(async session => {
+    await lockSlotWrites([req.params.id], session);
     const slot = await Slot.findById(req.params.id).session(session);
     if (!slot) throw new ReservationError('Slot not found.', 404);
     if (slot.returnCapacityCbm > 0) throw new ReservationError('This slot has space held for a return.');
     if (await OrderAllocation.exists({ slot: slot._id, $or: [{ status: "Reserved" }, { status: { $exists: false } }] }).session(session)) {
       throw new ReservationError("This slot is reserved for orders. Resolve its reservations and collected stock before deleting it.");
     }
+    if (await SlotItem.exists({ slot: slot._id, qty: { $gt: 0 } }).session(session)) {
+      throw new ReservationError('This slot still contains stock. Move or reconcile that stock before deleting the location.');
+    }
+    await SlotItem.deleteMany({ slot: slot._id, qty: 0 }).session(session);
     await slot.deleteOne({ session });
     return slot;
   });

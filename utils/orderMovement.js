@@ -12,6 +12,7 @@ import { deliveryHoldsGoods, deliveryIsOut } from './deliveryMovementState.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { recordWorkerWork, voidWorkerWork } from './workerWork.js';
 import { stockReturnLockReason } from './stockReturnState.js';
+import { lockSlotWrites } from './slotWriteGuard.js';
 import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
@@ -32,7 +33,7 @@ export async function movementReadyReason(order, rows, session = null, snapshot 
   }
   if (!ordered.size || ordered.size !== reserved.size || [...ordered].some(([p, q]) => reserved.get(p) !== q)) return 'Reserve all items before updating delivery.';
   const products = [...ordered.keys()];
-  const stocks = snapshot?.stock || await SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive').session(session).lean();
+  const stocks = snapshot?.stock || await SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive makeSpaceJob').session(session).lean();
   const others = snapshot?.others || await OrderAllocation.find({ product: { $in: products }, order: { $ne: order._id }, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }).session(session).lean();
   const plan = buildOrderReservationPlan(order, rows, stocks, others);
   if (plan.issues.length) return plan.issues.map(i => i.message).join(' ');
@@ -150,6 +151,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       if (method === 'courier' && !handler) reject('Enter the courier name.', 400);
     }
     const rows = await OrderAllocation.find({ order: orderId }).session(session).lean();
+    await lockSlotWrites(rows.filter(isReserved).map(row => row.slot), session);
     await lockStock({ product: { $in: order.orderItems.map(i => i.product) } }, session);
     if (action === 'corrected') {
       if (!actor.isAdmin || body.confirmedCorrection !== true || !note.trim()) reject('Confirm this was recorded by mistake and give a reason.', 400);

@@ -7,14 +7,9 @@ import { logInventoryMovement } from "./inventoryMovement.js";
 import { buildOrderReservationPlan, isReserved, reservationId as id } from "./orderReservationPlan.js";
 import { packingSummary } from "./packingState.js";
 import { resolvePackingHelp } from "./packingHelpState.js";
+import { lockSlotWrites, ReservationError } from './slotWriteGuard.js';
 
-export class ReservationError extends Error {
-  constructor(message, statusCode = 409, issues) {
-    super(message);
-    this.statusCode = statusCode;
-    this.issues = issues;
-  }
-}
+export { ReservationError };
 
 export async function recomputeAllocationStatus(orderId, session = null) {
   const order = await Order.findById(orderId).select("orderItems deliveryCharge extraFee totalPrice deliveredAt allocationStatus allocatedAt packingSentAt packingSummary status stockFinalizedAt +packingHelp").session(session);
@@ -78,6 +73,7 @@ export async function saveOrderReservation({ orderId, productId, slotId, qty, no
     const order = await lockOrder(orderId, session);
     const orderedQty = order.orderItems.filter((item) => id(item.product) === productId).reduce((sum, item) => sum + item.qty, 0);
     if (!orderedQty) throw new ReservationError("Product is not part of this order.", 400);
+    await lockSlotWrites([slotId], session);
     await lockStock({ product: productId, slot: slotId }, session);
     const stock = await SlotItem.findOne({ product: productId, slot: slotId }).select("qty").session(session).lean();
     if (!stock) throw new ReservationError("Slot item not found for this product.", 404);
@@ -106,6 +102,7 @@ export async function removeOrderReservation({ orderId, allocationId, actor }) {
     if (!allocation) throw new ReservationError("Allocation not found.", 404);
     if (id(allocation.order) !== orderId) throw new ReservationError("Allocation does not belong to this order.", 400);
     if (allocation.pickedQty > 0) throw new ReservationError("Collected stock cannot be released. Confirm its physical return or correct the picked quantity first.");
+    await lockSlotWrites([allocation.slot], session);
     await lockStock({ product: allocation.product, slot: allocation.slot }, session);
     if (isReserved(allocation)) await logInventoryMovement({ type: "RELEASE", product: allocation.product, slot: allocation.slot, order: orderId, allocation: allocation._id, qty: allocation.qty, actor, note: allocation.note }, session);
     await allocation.deleteOne({ session });
@@ -119,11 +116,12 @@ export async function reserveAllOrderItems({ orderId, actor }) {
     const order = await lockOrder(orderId, session);
     const productIds = [...new Set(order.orderItems.map((item) => id(item.product)))];
     await lockStock({ product: { $in: productIds } }, session);
-    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store").session(session).lean();
+    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store isActive makeSpaceJob").session(session).lean();
     const own = await OrderAllocation.find({ order: orderId }).session(session).lean();
     const others = await OrderAllocation.find({ product: { $in: productIds }, order: { $ne: orderId }, $or: [{ status: "Reserved" }, { status: { $exists: false } }] }).select("product slot qty status").session(session).lean();
     const plan = buildOrderReservationPlan(order, own, stock, others);
     if (plan.issues.length) throw new ReservationError("No new reservations made. Resolve the reported issues, then check the whole order again.", 409, plan.issues);
+    await lockSlotWrites(plan.changes.map(row => row.slotId), session);
     // No allocation writes occur until every item has passed validation.
     for (const row of plan.changes) {
       const allocation = await OrderAllocation.findOneAndUpdate({ order: orderId, product: row.productId, slot: row.slotId }, { $set: { qty: row.qty, by: actor, status: "Reserved", note: "", deductedAt: null, deductedBy: null }, $unset: { expiresAt: "" } }, { new: true, upsert: true, setDefaultsOnInsert: true, session });

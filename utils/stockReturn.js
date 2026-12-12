@@ -413,7 +413,7 @@ export async function changeStockReturn(taskId, actor, body) {
 }
 
 export async function returnSlotChoices() {
-  const slots = await Slot.find({ isActive: { $ne: false } }).select('label store unit position cbm occupiedCbm returnCapacityCbm')
+  const slots = await Slot.find({ isActive: { $ne: false }, makeSpaceJob: null }).select('label store unit position cbm occupiedCbm returnCapacityCbm')
     .sort({ store: 1, unit: 1, position: 1 }).lean();
   return slots.map(slot => ({ id: id(slot), label: slot.label,
     freeCbm: Math.max(0, slot.cbm - (slot.occupiedCbm || 0) - (slot.returnCapacityCbm || 0)) }));

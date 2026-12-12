@@ -78,13 +78,13 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     state.todo = 13;
     state.waiting = 2;
     await page.goto(origin + '/packing?tab=recent&todoPage=2');
-    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
     await activeTab.getByText('13', { exact: true }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     state.todo = 3;
     await page.clock.fastForward(11 * 60 * 1000);
     await activeTab.getByText('3', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+    assert.equal(await page.getByRole('link', { name: 'Recent orders', exact: true }).getAttribute('aria-current'), 'page');
     assert.deepEqual(state.writes, []);
   });
 
@@ -92,11 +92,11 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     const { page, state } = await fixture(t, 390, { daytime: true });
     await page.goto(origin + '/packing?tab=recent');
     await page.getByRole('heading', { name: 'Grand Printing', exact: true }).waitFor();
-    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
     state.todo = 1;
     await resumeAfter(page, 2);
     await activeTab.getByText('1', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+    assert.equal(await page.getByRole('link', { name: 'Recent orders', exact: true }).getAttribute('aria-current'), 'page');
 
     state.todo = 2;
     await resumeAfter(page, 10);
@@ -112,8 +112,8 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     state.todo = 1;
     state.waiting = 2;
     await page.goto(origin + '/packing?tab=recent');
-    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
-    const recentTab = page.getByRole('button', { name: 'Recent work', exact: true });
+    const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
+    const recentTab = page.getByRole('link', { name: 'Recent orders', exact: true });
     await activeTab.getByText('1', { exact: true }).waitFor();
     state.failWork = true;
     await resumeAfter(page, 10);
@@ -136,7 +136,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     const { page, state } = await fixture(t, 390, { daytime: true });
     state.todo = 1;
     await page.goto(origin + '/packing?tab=recent');
-    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
     await activeTab.getByText('1', { exact: true }).waitFor();
     let release;
     state.holdWork = new Promise(resolve => { release = resolve; });
@@ -148,14 +148,14 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.getByRole('button', { name: 'Yesterday', exact: true }).click();
     release();
     await activeTab.getByText('2', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Recent work', exact: true }).getAttribute('aria-current'), 'page');
+    assert.equal(await page.getByRole('link', { name: 'Recent orders', exact: true }).getAttribute('aria-current'), 'page');
   });
 
   await t.test('resuming checks for work again if an earlier request was still pending', async t => {
     const { page, state } = await fixture(t, 390, { daytime: true });
     state.todo = 1;
     await page.goto(origin + '/packing?tab=recent');
-    const activeTab = page.getByRole('button', { name: 'Active work', exact: true });
+    const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
     await activeTab.getByText('1', { exact: true }).waitFor();
     state.todo = 0;
     let release;
@@ -195,7 +195,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.getByText('10 × 100yd Roll', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: /Mark packed|Mark delivered|Assign delivery|Record payment/ }).count(), 0);
     state.offline = true; await page.clock.fastForward(11000);
-    await page.getByText('A new day has started. Refresh to see your current work history.', { exact: true }).waitFor();
+    await page.getByText('A new day has started. Refresh to see the latest activity.', { exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Grand Printing', exact: true }).count(), 0);
     assert.equal(await page.locator('article').count(), 0);
     assert.deepEqual(state.unexpected, []); assert.deepEqual(state.writes, []);
@@ -205,7 +205,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.getByRole('heading', { name: 'Carton ABC123', exact: true }).waitFor();
     assert.equal(await page.getByRole('link', { name: /Get directions|Call recipient/ }).count(), 0);
     state.offline = true; await page.clock.fastForward(11000);
-    await page.getByText('This completed task is outside your three-day work history. Contact an admin if you need help.', { exact: true }).waitFor();
+    await page.getByText('This order activity is outside your three-day history. Contact an admin if you need help.', { exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Carton ABC123', exact: true }).count(), 0);
     assert.deepEqual(state.unexpected, []); assert.deepEqual(state.writes, []);
   });
@@ -230,8 +230,8 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
   await t.test('permission errors remove a previously displayed history card', async t => {
     const { page, state } = await fixture(t); await page.goto(origin + '/packing?tab=recent');
     await page.getByRole('heading', { name: 'Grand Printing', exact: true }).waitFor();
-    state.denied = true; await page.getByRole('button', { name: 'Refresh work history', exact: true }).click();
-    await page.getByText('Work history is no longer available to this account.', { exact: true }).waitFor();
+    state.denied = true; await page.getByRole('button', { name: 'Refresh packing and delivery history', exact: true }).click();
+    await page.getByText('This history is no longer available to this account.', { exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Grand Printing', exact: true }).count(), 0);
     assert.deepEqual(state.unexpected, []);
   });

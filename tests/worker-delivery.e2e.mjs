@@ -22,7 +22,8 @@ import orderRoutes from "../routes/orderRoutes.js";
 import siteSettingsRoutes from "../routes/siteSettingsRoutes.js";
 import { errorHandler } from "../middleware/errorMiddleware.js";
 
-const uri = process.env.WORKER_DELIVERY_E2E_URI, frontend = 'http://localhost:5173';
+const uri = process.env.WORKER_DELIVERY_E2E_URI;
+const frontend = process.env.WORKER_DELIVERY_E2E_ORIGIN || 'http://localhost:5173';
 test('admin assigns a separate driver while workers only pack and record delivery events', { skip: !uri, timeout: 60000 }, async t => {
   assert.match(uri, /^mongodb:\/\/127\.0\.0\.1:\d+\/megadie_worker_delivery_e2e_test(?:\?|$)/);
   process.env.NODE_ENV = 'test'; process.env.JWT_SECRET = 'isolated-driver-e2e';
@@ -73,7 +74,7 @@ test('admin assigns a separate driver while workers only pack and record deliver
   const packingPage = await login(packer);
   await packingPage.getByText('No orders need your action right now.', { exact: true }).waitFor();
   assert.equal(await packingPage.getByRole('article').count(), 0);
-  await packingPage.getByRole('button', { name: 'Recent work', exact: true }).click();
+  await packingPage.getByRole('link', { name: 'Recent orders', exact: true }).click();
   await packingPage.getByRole('article').getByText('Packed', { exact: true }).waitFor();
   assert.equal(await packingPage.getByText('Al Ain warehouse', { exact: true }).count(), 0);
   assert.equal(await packingPage.getByRole('button', { name: /Assign delivery|Change delivery worker/ }).count(), 0);
@@ -120,15 +121,15 @@ test('admin assigns a separate driver while workers only pack and record deliver
   assert.deepEqual(await Payment.find({ invoice: invoice._id }).lean(), paymentsBefore);
   assert.deepEqual(await OrderAllocation.find({ order: order._id }).lean(), allocationsBefore);
   assert.deepEqual(await SlotItem.find({ product: productId }).lean(), stockBefore);
-  await deliveryPage.getByRole('link', { name: 'Recent work', exact: true }).click();
-  await deliveryPage.getByRole('heading', { name: 'Recent work', exact: true }).waitFor();
+  await deliveryPage.getByRole('link', { name: 'Back to recent orders', exact: true }).click();
+  await deliveryPage.getByRole('heading', { name: 'Packing and deliveries', exact: true }).waitFor();
   await deliveryPage.getByRole('heading', { name: 'Client', exact: true }).waitFor();
   await deliveryPage.getByText('View items · 1 item · 10 units', { exact: true }).click();
   assert.equal(await deliveryPage.getByText('RIB-TEST', { exact: true }).count(), 1);
   assert.equal(await deliveryPage.getByText('10 × 100yd Roll', { exact: true }).count(), 1);
   assert.equal(await deliveryPage.getByText('Al Ain warehouse', { exact: true }).count(), 0);
   await deliveryPage.getByRole('button', { name: 'Yesterday', exact: true }).click();
-  await deliveryPage.getByText('No completed work in this period. Nothing to see here yet.', { exact: true }).waitFor();
+  await deliveryPage.getByText('No packing or deliveries recorded for this day.', { exact: true }).waitFor();
   await deliveryPage.getByRole('button', { name: 'Today', exact: true }).click();
   await deliveryPage.getByRole('heading', { name: 'Client', exact: true }).waitFor();
   await deliveryPage.screenshot({ path: '../output/worker-recent-work-mobile.png', fullPage: true });
@@ -184,7 +185,7 @@ test('admin assigns a separate driver while workers only pack and record deliver
   await deliveryPage.getByRole('link', { name: 'Continue to delivery', exact: true }).waitFor();
   assert.equal(await deliveryPage.getByRole('button', { name: 'Mark delivered', exact: true }).count(), 0);
   await deliveryPage.screenshot({ path: '../output/worker-active-work-handoff-mobile.png', fullPage: true });
-  await deliveryPage.getByRole('link', { name: 'Back to active work', exact: true }).click();
+  await deliveryPage.getByRole('link', { name: 'Back to active orders', exact: true }).click();
   await deliveryPage.getByRole('button', { name: 'Mark out for delivery', exact: true }).waitFor();
   assert.equal(await deliveryPage.getByRole('article').count(), 1);
   assert.equal(await deliveryPage.getByRole('progressbar').count(), 0);
@@ -199,7 +200,7 @@ test('admin assigns a separate driver while workers only pack and record deliver
   assert.equal((await Order.findById(combined._id)).status, 'Delivered');
   assert.equal(await WorkerWork.countDocuments({ order: combined._id, worker: driver._id, active: true }), 2);
 
-  // Packing-only completion leaves Active work and becomes a limited receipt.
+  // Packing-only completion leaves Active orders and becomes a limited receipt.
   const packingOnly = await Order.create({ user: customer._id, status: 'Shipping', orderItems: [{ product: productId, sku: 'RIB-TEST', qty: 1, unitPrice: 12 }], totalPrice: 12, allocationStatus: 'Allocated', packingWorker: packer._id, packingSentAt: new Date(), preparationMode: 'prepare_only', deliveryWorker: driver._id, deliveryDetails: { contactName: 'PRIVATE NEXT RECIPIENT', address: 'PRIVATE NEXT DESTINATION', phoneNumber: '+971501234567' } });
   await OrderAllocation.create({ order: packingOnly._id, product: productId, slot: slot._id, qty: 1, by: admin._id });
   await packingPage.goto(frontend + '/packing');
@@ -211,7 +212,7 @@ test('admin assigns a separate driver while workers only pack and record deliver
   assert.equal(await packingPage.getByText('PRIVATE NEXT DESTINATION', { exact: true }).count(), 0);
   assert.equal(await packingPage.getByRole('button', { name: /Mark out for delivery|Mark delivered/ }).count(), 0);
   await packingPage.screenshot({ path: '../output/worker-packing-only-complete-mobile.png', fullPage: true });
-  await packingPage.getByRole('link', { name: 'Back to active work', exact: true }).click();
+  await packingPage.getByRole('link', { name: 'Back to active orders', exact: true }).click();
   await packingPage.getByText('No orders need your action right now.', { exact: true }).waitFor();
   assert.equal(await packingPage.getByRole('article').count(), 0);
   const packedOnlyRecord = await Order.findById(packingOnly._id);

@@ -2,6 +2,8 @@
 import Product from "../models/productModel.js";
 import Category from "../models/categoryModel.js";
 import SlotItem from "../models/slotItemModel.js";
+import Slot from "../models/slotModel.js";
+import { transaction, ReservationError } from "../utils/orderReservations.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import PriceRule from "../models/priceRuleModel.js";
 import asyncHandler from "../middleware/asyncHandler.js";
@@ -205,38 +207,48 @@ export const getProductsAdmin = asyncHandler(async (req, res) => {
    Update product (auto-rebuilds sku & name via model hook)
    ========================= */
 export const updateProduct = asyncHandler(async (req, res) => {
-  const product = await Product.findById(req.params.id);
-  if (!product) {
-    res.status(404);
-    throw new Error("Product not found.");
-  }
-
-  const incoming = { ...(req.body || {}) };
-  if (Object.prototype.hasOwnProperty.call(incoming, "priceRule")) {
-    incoming.priceRule = await ensureValidPriceRule(res, incoming.priceRule);
-  }
-  const changes = {};
-
-  Object.keys(incoming).forEach((key) => {
-    // Skip immutable / derived fields
-    if (key === "_id" || key === "id" || key === "sku") return;
-
-    const before = product[key];
-    const after = incoming[key] ?? before;
-
-    const changed =
-      (before instanceof Date &&
-        after instanceof Date &&
-        +before !== +after) ||
-      (!(before instanceof Date) && before !== after);
-
-    if (changed) {
-      changes[key] = { from: before ?? null, to: after ?? null };
-      product[key] = after;
+  const { updated, changes } = await transaction(async session => {
+    const product = await Product.findById(req.params.id).session(session);
+    if (!product) {
+      res.status(404);
+      throw new Error("Product not found.");
     }
-  });
 
-  const updated = await product.save(); // triggers validation + pre('validate') -> sku + name
+    const incoming = { ...(req.body || {}) };
+    if (Object.prototype.hasOwnProperty.call(incoming, "priceRule")) {
+      incoming.priceRule = await ensureValidPriceRule(res, incoming.priceRule);
+    }
+    const changes = {};
+
+    Object.keys(incoming).forEach((key) => {
+      // Skip immutable / derived fields
+      if (['_id', 'id', 'sku', 'inventoryRevision'].includes(key)) return;
+
+      const before = product[key];
+      const after = incoming[key] ?? before;
+
+      const changed =
+        (before instanceof Date &&
+          after instanceof Date &&
+          +before !== +after) ||
+        (!(before instanceof Date) && before !== after);
+
+      if (changed) {
+        changes[key] = { from: before ?? null, to: after ?? null };
+        product[key] = after;
+      }
+    });
+
+    const affectsShelfStock = ['cbm', 'packingUnit', 'productType', 'category', 'size', 'color', 'variant', 'grade', 'finish', 'catalogCode'].some(key => Object.hasOwn(changes, key));
+    if (affectsShelfStock) {
+      const slots = await SlotItem.distinct('slot', { product: product._id, qty: { $gt: 0 } }).session(session);
+      if (await Slot.exists({ _id: { $in: slots }, makeSpaceJob: { $ne: null } }).session(session)) {
+        throw new ReservationError('This product is in an active warehouse move. Finish the move before changing its measurements or SKU details.');
+      }
+    }
+    const updated = await product.save({ session });
+    return { updated, changes };
+  });
 
   const changedKeys = Object.keys(changes);
   const message = changedKeys.length

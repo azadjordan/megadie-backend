@@ -109,6 +109,7 @@ const productSchema = new mongoose.Schema(
       message: tapeVariantMessage,
     } },
     cbm: { type: Number, min: 0, required: true },
+    inventoryRevision: { type: Number, select: false },
 
     grade: { type: String, enum: GRADES },
 

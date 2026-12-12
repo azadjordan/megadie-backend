@@ -89,9 +89,10 @@ try {
           const occupiedCbm = protectedStock.filter(r => key(r.slot) === key(s._id)).reduce((n, r) => n + r.cbm, 0);
           requireCondition(Number.isFinite(occupiedCbm) && occupiedCbm >= 0, 'Invalid remaining occupancy.');
           const fillPercent = s.cbm > 0 ? occupiedCbm / s.cbm * 100 : 0;
-          return { updateOne: { filter: { _id: s._id }, update: { $set: { occupiedCbm, fillPercent, updatedAt: now } } } };
+          return { updateOne: { filter: { _id: s._id, makeSpaceJob: null }, update: { $set: { occupiedCbm, fillPercent, updatedAt: now }, $inc: { inventoryRevision: 1 } } } };
         });
-        await db.collection('slots').bulkWrite(updates, { session });
+        const updated = await db.collection('slots').bulkWrite(updates, { session });
+        requireCondition(updated.matchedCount === updates.length, 'A slot is held for a warehouse move; transaction aborted.');
         const after = await readState(db, session);
         requireCondition(after.targets.length === 0, 'Targeted ribbon stock remains.');
         requireCondition(hash(after.stock) === hash(protectedStock), 'Protected stock mismatch.');

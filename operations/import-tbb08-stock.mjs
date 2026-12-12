@@ -168,9 +168,9 @@ async function main() {
           }
         }
         for (const s of plan.slotPlans) {
-          const update = await db.collection('slots').updateOne({_id: new mongoose.Types.ObjectId(s.slotId), occupiedCbm: s.currentCbm},
-            {$set: {occupiedCbm: s.resultCbm, fillPercent: s.fillPercent, updatedAt: now}}, {session});
-          if (update.matchedCount !== 1) fail(`Occupancy changed in ${s.slot}`);
+          const update = await db.collection('slots').updateOne({_id: new mongoose.Types.ObjectId(s.slotId), occupiedCbm: s.currentCbm, makeSpaceJob: null},
+            {$set: {occupiedCbm: s.resultCbm, fillPercent: s.fillPercent, updatedAt: now}, $inc: {inventoryRevision: 1}}, {session});
+          if (update.matchedCount !== 1) fail(`Occupancy changed or warehouse move active in ${s.slot}`);
         }
         applied = {shipment: SHIPMENT, mode: 'applied', csvHash, previewHash: plan.previewHash,
           rows: plan.rows, addedRolls: plan.addQty, affectedSlots: plan.affectedSlots,

@@ -12,6 +12,7 @@ import { transaction, lockOrder, lockStock, recomputeAllocationStatus, Reservati
 import { reservationId as id } from "./orderReservationPlan.js";
 import { buildOrderItemChangePlan } from "./orderItemChangePlan.js";
 import { logInventoryMovement } from "./inventoryMovement.js";
+import { lockSlotWrites } from './slotWriteGuard.js';
 
 const active = { $or: [{ status: "Reserved" }, { status: { $exists: false } }] };
 const reject = (message, status = 409, refresh = false, issues) => Object.assign(new ReservationError(message, status, issues), { refresh });
@@ -63,7 +64,7 @@ async function planFor(order, incoming, version, session) {
   const [products, allocations, stock, others] = await Promise.all([
     Product.find({ _id: { $in: ids } }).select("name sku packingUnit isActive").sort({ _id: 1 }).session(session).lean(),
     rowsFor(order._id, session),
-    SlotItem.find({ product: { $in: ids } }).populate("slot", "label store isActive").sort({ _id: 1 }).session(session).lean(),
+    SlotItem.find({ product: { $in: ids } }).populate("slot", "label store isActive makeSpaceJob").sort({ _id: 1 }).session(session).lean(),
     OrderAllocation.find({ product: { $in: ids }, order: { $ne: order._id }, ...active }).select("product slot qty status").session(session).lean(),
   ]);
   const items = normalize(order, incoming, products);
@@ -127,6 +128,7 @@ export async function saveOrderItems({ orderId, actor, expectedRevision, items, 
     if (plan.requiresPhysicalReturn && confirmedPhysicalReturn !== true) throw reject("Confirm the listed goods are physically back in their original slots.", 400);
     if (plan.cancelOrder && cancelOrder !== true) throw reject("Confirm whole-order cancellation when removing every item.", 400);
     const changes = plan.allocations.filter(r => r.qty !== r.previousQty || r.pickedQty !== r.previousPickedQty || r.pickProblem !== r.previousProblem);
+    await lockSlotWrites(changes.map(row => row.slotId), session);
     for (const row of changes) {
       if (!row.qty) {
         if (row.allocationId) await OrderAllocation.deleteOne({ _id: row.allocationId, order: order._id }).session(session);
@@ -167,10 +169,10 @@ export async function searchOrderItemProducts(search) {
   const products = await Product.find({ isActive: { $ne: false }, $or: [{ name: { $regex: escaped, $options: "i" } }, { sku: { $regex: escaped, $options: "i" } }] }).select("name sku packingUnit").sort({ sku: 1, _id: 1 }).limit(12).lean();
   const ids = products.map(p => p._id);
   const [stock, reservations] = await Promise.all([
-    SlotItem.find({ product: { $in: ids } }).populate("slot", "label store isActive").select("product slot qty").lean(),
+    SlotItem.find({ product: { $in: ids } }).populate("slot", "label store isActive makeSpaceJob").select("product slot qty").lean(),
     OrderAllocation.find({ product: { $in: ids }, ...active }).select("product slot qty").lean(),
   ]);
   const held = new Map();
   for (const row of reservations) { const key = id(row.product) + ':' + id(row.slot); held.set(key, (held.get(key) || 0) + row.qty); }
-  return products.map(p => ({ productId: id(p), name: p.name, sku: p.sku, unit: p.packingUnit || "units", availableQty: stock.filter(s => id(s.product) === id(p) && s.slot?.label && s.slot.store === "AE1" && s.slot.isActive !== false).reduce((sum,s) => sum + Math.max(0,s.qty - (held.get(id(p)+':'+id(s.slot)) || 0)),0) }));
+  return products.map(p => ({ productId: id(p), name: p.name, sku: p.sku, unit: p.packingUnit || "units", availableQty: stock.filter(s => id(s.product) === id(p) && s.slot?.label && s.slot.store === "AE1" && s.slot.isActive !== false && !s.slot.makeSpaceJob).reduce((sum,s) => sum + Math.max(0,s.qty - (held.get(id(p)+':'+id(s.slot)) || 0)),0) }));
 }

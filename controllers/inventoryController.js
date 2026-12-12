@@ -5,6 +5,7 @@ import Product from "../models/productModel.js";
 import SlotItem from "../models/slotItemModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import InventoryMovement from "../models/inventoryMovementModel.js";
+import { makeSpaceAvailable } from '../utils/makeSpace.js';
 import {
   buildProductFilter,
   parsePagination,
@@ -717,6 +718,7 @@ export const getInventoryMovements = asyncHandler(async (req, res) => {
     success: true,
     message: "Inventory movements retrieved successfully.",
     data: rows,
+    makeSpaceAvailable: await makeSpaceAvailable(),
     pagination: {
       page,
       limit,

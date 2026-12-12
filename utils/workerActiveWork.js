@@ -71,7 +71,7 @@ export async function listActiveWorkerWork(actor, query = {}) {
     .populate('product', 'name sku packingUnit').populate('slot', 'label store isActive').sort({ createdAt: 1, _id: 1 }).lean() : [];
   const products = [...new Set(orders.flatMap(order => order.orderItems.map(item => id(item.product))))];
   const [stock, reservations] = products.length ? await Promise.all([
-    SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive').sort({ qty: 1, createdAt: -1, _id: 1 }).lean(),
+    SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive makeSpaceJob').sort({ qty: 1, createdAt: -1, _id: 1 }).lean(),
     OrderAllocation.find({ product: { $in: products }, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }).select('order product slot qty').lean(),
   ]) : [[], []];
   const normalCards = await Promise.all(orders.map(async order => {

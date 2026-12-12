@@ -301,7 +301,7 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     await employee.getByRole('button', { name: 'Finish return', exact: true }).click();
     await employee.getByRole('button', { name: 'Finish & release', exact: true }).click();
     await employee.getByRole('heading', { name: 'Return completed', exact: true }).waitFor();
-    await employee.getByRole('link', { name: 'Back to recent work' }).click();
+    await employee.getByRole('link', { name: 'Back to recent orders' }).click();
     await employee.getByRole('region', { name: 'Completed returns' }).getByRole('link', { name: new RegExp(f.order.orderNumber.split('-').at(-1)) }).waitFor();
     assert.equal(await OrderAllocation.countDocuments({ order: f.order._id }), 0);
   });

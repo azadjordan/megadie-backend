@@ -431,7 +431,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await page.reload();
     await page.getByRole('article', { name: 'RIB-RED-25MM', exact: true }).getByText('Admin help requested', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Mark packed', exact: true }).isDisabled(), true);
-    await page.getByRole('link', { name: 'Back to active work', exact: true }).click();
+    await page.getByRole('link', { name: 'Back to active orders', exact: true }).click();
     await page.getByRole('heading', { name: 'My work', exact: true }).waitFor();
     await page.getByText('Admin help requested. You can continue other picking work.', { exact: true }).waitFor();
     assert.deepEqual(state.writes.map(write => write.action), ['problem', 'help']);
@@ -941,7 +941,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await page.getByText("Loading your work…", { exact: true }).first().waitFor();
     assert.equal(await page.getByText("No orders need your action right now.", { exact: true }).count(), 0);
     state.holdList = false; state.finishList();
-    for (const name of ["To do", "Waiting"]) await page.getByRole("heading", { name: new RegExp(name) }).waitFor();
+    for (const name of ["Needs your action", "Waiting"]) await page.getByRole("heading", { name: new RegExp(name) }).waitFor();
     await page.getByText("No orders need your action right now.", { exact: true }).waitFor();
     await page.getByText("No orders waiting on someone else.", { exact: true }).waitFor();
     await page.screenshot({ path: "/Users/azad/Developer/megadie/output/worker-packing-refined-empty.png", fullPage: true });
@@ -957,7 +957,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await page.goto(`${origin}/packing`);
     await page.getByRole("article").filter({ has: page.getByRole("heading", { name: "Ahmed Trading 0", exact: true }) }).getByRole("link", { name: "Continue packing", exact: true }).waitFor();
     assert.equal(await page.getByText("35 of 100 units collected", { exact: true }).count(), 12);
-    const queue = page.getByRole("region", { name: "To do", exact: true });
+    const queue = page.getByRole("region", { name: "Needs your action", exact: true });
     await queue.getByRole("button", { name: "Next", exact: true }).click();
     await queue.getByRole("article").filter({ has: page.getByRole("heading", { name: "Ahmed Trading 12", exact: true }) }).getByRole("link", { name: "Continue packing", exact: true }).waitFor();
     assert.equal(await queue.getByRole("link", { name: "Continue packing", exact: true }).count(), 1);
@@ -967,7 +967,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await queue.getByRole("article").filter({ has: page.getByRole("heading", { name: "Ahmed Trading 0", exact: true }) }).getByRole("link", { name: "Continue packing", exact: true }).waitFor();
     state.boardRows = [...state.boardRows.slice(0, 3), ...state.boardRows.slice(13)];
     await page.getByRole("button", { name: "Refresh active work", exact: true }).click();
-    await page.getByRole("heading", { name: /^To do.*4/, exact: false }).waitFor();
+    await page.getByRole("heading", { name: /^Needs your action.*4/, exact: false }).waitFor();
     await page.screenshot({ path: "/Users/azad/Developer/megadie/output/worker-packing-refined-home-desktop.png", fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -1320,7 +1320,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     const scroll = await page.evaluate(() => window.scrollY); assert.ok(scroll > 1000);
     await last.getByRole('link', { name: 'Start packing', exact: true }).click();
     await page.getByRole('button', { name: 'Picked all 10', exact: true }).waitFor();
-    await page.getByRole('link', { name: 'Back to active work', exact: true }).click();
+    await page.getByRole('link', { name: 'Back to active orders', exact: true }).click();
     await page.getByRole('heading', { name: 'My work', exact: true }).waitFor();
     assert.equal(new URL(page.url()).searchParams.get('todoPage'), '2');
     await page.waitForFunction(expected => Math.abs(window.scrollY - expected) < 80, scroll);

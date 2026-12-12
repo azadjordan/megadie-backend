@@ -20,6 +20,7 @@ import { activePackingHelp, resolvePackingHelp } from "./packingHelpState.js";
 import { getWorkerWorkOrder, packingHandoffSummary, preserveWorkerWork, recordWorkerWork, voidWorkerWork } from './workerWork.js';
 import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
 import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
+import { lockSlotWrites } from './slotWriteGuard.js';
 
 const validId = value => typeof value === "string" && mongoose.isValidObjectId(value);
 const active = { $or: [{ status: "Reserved" }, { status: { $exists: false } }] };
@@ -84,7 +85,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     else products.set(productId, { productId, sku: item.sku, name: item.productName || item.sku, unit: "units", qty: item.qty, pickedQty: 0, reservedQty: 0, allocations: [], alternatives: [] });
   }
   const stock = snapshot?.stock || await SlotItem.find({ product: { $in: [...products.keys()] } })
-    .populate("slot", "label store isActive").sort({ qty: 1, createdAt: -1, _id: 1 }).session(session).lean();
+    .populate("slot", "label store isActive makeSpaceJob").sort({ qty: 1, createdAt: -1, _id: 1 }).session(session).lean();
   const reservations = snapshot?.reservations || await OrderAllocation.find({ product: { $in: [...products.keys()] }, ...active }).select("product slot qty").session(session).lean();
   const reserved = new Map();
   for (const row of reservations) {
@@ -103,7 +104,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     p.allocations.push({ allocationId: id(row), slotId: id(row.slot), slot: row.slot?.label || "Unknown slot", qty: row.qty, pickedQty: row.pickedQty || 0, problemQty: row.pickProblem ? Math.max(0, row.qty - (row.pickedQty || 0)) : 0, status: row.status || "Reserved", canPick: !deliveryStockLockReason(order) && isReserved(row) && !row.pickProblem && !order.stockFinalizedAt && Boolean(row.slot?.label && row.slot.store === 'AE1' && row.slot.isActive !== false) });
   }
   for (const row of stock) {
-    if (!row.slot?.label || row.slot.store !== "AE1" || row.slot.isActive === false) continue;
+    if (!row.slot?.label || row.slot.store !== "AE1" || row.slot.isActive === false || row.slot.makeSpaceJob) continue;
     const p = products.get(id(row.product));
     const reported = reports.some(report => id(report.product) === p.productId && id(report.slot) === id(row.slot));
     const free = Math.max(0, row.qty - (reserved.get(`${p.productId}:${id(row.slot)}`) || 0));
@@ -165,7 +166,7 @@ export async function sendToWorker({ orderId, actor, expectedRevision, workerId,
     if (!worker) throw new ReservationError("This worker account is no longer enabled.");
     const productIds = [...new Set(order.orderItems.map(item => id(item.product)))];
     await lockStock({ product: { $in: productIds } }, session);
-    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store isActive").session(session).lean();
+    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store isActive makeSpaceJob").session(session).lean();
     const rows = await OrderAllocation.find({ order: orderId }).session(session).lean();
     const others = await OrderAllocation.find({ product: { $in: productIds }, order: { $ne: order._id }, ...active }).select("product slot qty status").session(session).lean();
     const plan = buildOrderReservationPlan(order, rows, stock, others);
@@ -173,6 +174,7 @@ export async function sendToWorker({ orderId, actor, expectedRevision, workerId,
     if (plan.changes.length || order.orderItems.some(item => rows.filter(row => isReserved(row) && id(row.product) === id(item.product)).reduce((sum, row) => sum + row.qty, 0) < item.qty)) issues.push("Reserve every ordered quantity before sending to a worker.");
     if (rows.some(row => isReserved(row) && row.qty > (row.pickedQty || 0) && stock.find(s => id(s.product) === id(row.product) && id(s.slot) === id(row.slot))?.slot?.isActive === false)) issues.push("A reserved location is inactive. Review the reservations.");
     if (issues.length) throw new ReservationError(issues.join(" "));
+    await lockSlotWrites(rows.filter(isReserved).map(row => row.slot), session);
     if (saveDefault) {
       await saveCustomerLocation({ customerId: order.user, details, expectedCustomerLocation, confirmedMapLocation, session });
     }
@@ -255,6 +257,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       if (!validId(allocationId)) throw new ReservationError("Invalid reservation.", 400);
       const row = await OrderAllocation.findOne({ _id: allocationId, order: orderId, ...active }).session(session);
       if (!row) throw new ReservationError("This reservation changed. Refresh packing progress.");
+      await lockSlotWrites([row.slot, ...(action === 'replace' && validId(slotId) ? [slotId] : [])], session);
       await lockStock({ product: row.product, slot: row.slot }, session);
       if (action === "replace") {
         if (!validId(slotId) || !positive(qty) || id(row.slot) === slotId) throw new ReservationError("Select another location and a positive whole-number quantity.", 400);

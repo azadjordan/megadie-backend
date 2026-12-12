@@ -6,6 +6,7 @@ import SlotItem from "../models/slotItemModel.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { logInventoryMovement } from "../utils/inventoryMovement.js";
 import { ReservationError, recomputeAllocationStatus, saveOrderReservation, removeOrderReservation, reserveAllOrderItems } from "../utils/orderReservations.js";
+import { lockSlotWrites } from '../utils/slotWriteGuard.js';
 
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 
@@ -291,6 +292,7 @@ export const finalizeOrderAllocations = asyncHandler(async (req, res) => {
         );
       }
 
+      await lockSlotWrites(reservedAllocations.map(row => row.slot), session);
       const updatedAllocations = [];
       const occupancyDeltas = new Map();
       const addDelta = (slotKey, delta) => {

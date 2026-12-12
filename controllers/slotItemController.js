@@ -5,6 +5,8 @@ import Slot from "../models/slotModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { logInventoryMovement, getUnitCbm } from "../utils/inventoryMovement.js";
+import { lockSlotWrites } from '../utils/slotWriteGuard.js';
+import { transferSlotStock } from '../utils/transferSlotStock.js';
 
 const hasReservedAllocations = async (slotId, productIds, session = null) => {
   if (!productIds || productIds.length === 0) return false;
@@ -111,7 +113,7 @@ export const getSlotItemsByProduct = asyncHandler(async (req, res) => {
   }
 
   let items = await SlotItem.find({ product: productId })
-    .populate("slot", "label store unit position")
+    .populate("slot", "label store unit position makeSpaceJob")
     .sort({ qty: 1, createdAt: -1, _id: 1 })
     .lean();
 
@@ -146,7 +148,7 @@ export const getSlotItemsByProduct = asyncHandler(async (req, res) => {
       const slotKey = String(item.slot?._id || item.slot);
       const reservedQty = reservedBySlot.get(slotKey) || 0;
       const onHand = Number(item.qty) || 0;
-      const availableQty = Math.max(0, onHand - reservedQty);
+      const availableQty = item.slot?.makeSpaceJob ? 0 : Math.max(0, onHand - reservedQty);
       return { ...item, reservedQty, availableQty, pendingPickedQty: pending.get(slotKey) || 0 };
     });
   }
@@ -254,6 +256,7 @@ export const adjustSlotItem = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
+      await lockSlotWrites([slotId], session);
       const slot = await Slot.findById(slotId)
         .select("_id label cbm")
         .session(session);
@@ -359,6 +362,7 @@ export const adjustSlotItemsBulk = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
+      await lockSlotWrites([slotId], session);
       const slot = await Slot.findById(slotId)
         .select("_id label cbm")
         .session(session);
@@ -512,6 +516,7 @@ export const correctSlotItemCount = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
+      await lockSlotWrites([slotId], session);
       const slot = await Slot.findById(slotId)
         .select("_id label cbm returnCapacityCbm")
         .session(session);
@@ -717,19 +722,9 @@ export const moveSlotItems = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
-      const [fromSlot, toSlot] = await Promise.all([
-        Slot.findById(fromSlotId).select("_id label").session(session),
-        Slot.findById(toSlotId).select("_id label").session(session),
-      ]);
-
-      if (!fromSlot) {
-        res.status(404);
-        throw new Error("Source slot not found.");
-      }
-      if (!toSlot) {
-        res.status(404);
-        throw new Error("Target slot not found.");
-      }
+      await lockSlotWrites([fromSlotId, toSlotId], session);
+      const fromSlot = await Slot.findById(fromSlotId).session(session);
+      const toSlot = await Slot.findById(toSlotId).session(session);
 
       const slotItems = await SlotItem.find({
         _id: { $in: uniqueIds },
@@ -756,96 +751,8 @@ export const moveSlotItems = asyncHandler(async (req, res) => {
         );
       }
 
-      const targetItems = await SlotItem.find({
-        slot: toSlotId,
-        product: { $in: productIds },
-      }).session(session);
-      const targetByProduct = new Map(
-        targetItems.map((item) => [String(item.product), item])
-      );
-      const occupancyDeltas = new Map();
-      const addDelta = (slotKey, delta) => {
-        const key = String(slotKey);
-        occupancyDeltas.set(key, (occupancyDeltas.get(key) || 0) + delta);
-      };
-
-      for (const item of slotItems) {
-        const qtyValue = Number(item.qty) || 0;
-        const itemCbm = Number(item.cbm) || 0;
-        if (qtyValue <= 0 || itemCbm <= 0) {
-          await item.deleteOne({ session });
-          continue;
-        }
-
-        const itemId = String(item._id);
-        const qtyToMove = hasMoves ? moveMap.get(itemId) : qtyValue;
-        if (!Number.isFinite(qtyToMove) || qtyToMove <= 0) {
-          continue;
-        }
-        if (qtyToMove > qtyValue) {
-          res.status(400);
-          throw new Error(
-            "Move qty exceeds on-hand qty for one or more items."
-          );
-        }
-
-        const productKey = String(item.product);
-        const existingTarget = targetByProduct.get(productKey);
-        const unitCbm = getUnitCbm(itemCbm, qtyValue);
-        const movedCbm = unitCbm * qtyToMove;
-
-        if (movedCbm) {
-          addDelta(fromSlotId, -movedCbm);
-          addDelta(toSlotId, movedCbm);
-        }
-
-        if (existingTarget) {
-          existingTarget.qty = Number(existingTarget.qty || 0) + qtyToMove;
-          await existingTarget.save({ session });
-        } else {
-          if (qtyToMove === qtyValue) {
-            item.slot = toSlotId;
-            await item.save({ session });
-            targetByProduct.set(productKey, item);
-          } else {
-            const movedItem = new SlotItem({
-              product: item.product,
-              slot: toSlotId,
-              qty: qtyToMove,
-            });
-            const saved = await movedItem.save({ session });
-            targetByProduct.set(productKey, saved);
-          }
-        }
-
-        if (qtyToMove < qtyValue) {
-          item.qty = qtyValue - qtyToMove;
-          await item.save({ session });
-        } else if (qtyToMove === qtyValue && existingTarget) {
-          await item.deleteOne({ session });
-        }
-
-        await logInventoryMovement(
-          {
-            type: "MOVE",
-            product: item.product,
-            fromSlot: fromSlotId,
-            toSlot: toSlotId,
-            qty: qtyToMove,
-            unitCbm: unitCbm || undefined,
-            cbm: movedCbm || undefined,
-            actor: req.user?._id || null,
-          },
-          session
-        );
-
-        movedCount += 1;
-      }
-
-      for (const [slotKey, delta] of occupancyDeltas.entries()) {
-        if (!delta) continue;
-        await applySlotOccupancyDelta(slotKey, delta, session);
-      }
+      movedCount = await transferSlotStock({ source: fromSlot, destination: toSlot, items: slotItems,
+        quantities: moveMap, actor: req.user?._id, session });
     });
   } finally {
     session.endSession();
@@ -891,6 +798,7 @@ export const clearSlotItems = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
+      await lockSlotWrites([slotId], session);
       const slot = await Slot.findById(slotId).select("_id").session(session);
       if (!slot) {
         res.status(404);

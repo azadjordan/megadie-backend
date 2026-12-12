@@ -48,6 +48,8 @@ const slotSchema = new mongoose.Schema(
       min: 0,
     },
     returnCapacityCbm: { type: Number, min: 0, default: 0 },
+    makeSpaceJob: { type: mongoose.Schema.Types.ObjectId, ref: 'MakeSpaceJob' },
+    inventoryRevision: { type: Number, select: false },
     isActive: {
       type: Boolean,
       default: true,

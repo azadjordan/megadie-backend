@@ -40,7 +40,7 @@ slotItemSchema.pre("validate", async function (next) {
     }
 
     const Product = this.model("Product");
-    const p = await Product.findById(this.product).select("cbm").lean();
+    const p = await Product.findById(this.product).select("cbm").session(this.$session()).lean();
     if (!p) return next(new Error("Invalid product"));
 
     const unitCbm = typeof p.cbm === "number" ? p.cbm : 0;
