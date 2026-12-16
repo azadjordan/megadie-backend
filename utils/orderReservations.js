@@ -32,7 +32,12 @@ export async function recomputeAllocationStatus(orderId, session = null) {
 export async function transaction(work) {
   const session = await mongoose.startSession();
   try {
-    return await session.withTransaction(() => work(session), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, timeoutMS: 15000 });
+    // The driver's transaction-wide timeout adds maxTimeMS to ordinary cursor getMore commands.
+    return await session.withTransaction(() => work(session), {
+      readConcern: { level: "snapshot" },
+      writeConcern: { w: "majority" },
+      maxCommitTimeMS: 15000,
+    });
   } finally {
     await session.endSession();
   }

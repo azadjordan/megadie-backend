@@ -172,7 +172,13 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
   const get = job => call(base + '/jobs/' + job.id);
   const dashboard = () => call('/inventory/make-space', { actor: admin });
 
-  await t.test('holds win over an order and put-away, a repeated placement writes once, the final shelf check frees the slot', async () => {
+  await t.test('starting a move across multiple cursor batches protects stock through the final shelf check', async t => {
+    // Make the inventory query fetch a second MongoDB batch when the worker starts.
+    const emptyShelves = await Slot.insertMany(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].flatMap(unit =>
+      Array.from({ length: 12 }, (_, index) => ({ store: 'AE1', unit, position: index + 4, cbm: 0.01 })),
+    ));
+    t.after(() => Slot.deleteMany({ _id: { $in: emptyShelves.map(shelf => shelf._id) } }));
+
     const { product, slots: [source, destination] } = await seed('A', [3, 4, 0]);
     const alternative = await Slot.create({ store: 'AE1', unit: 'B', position: 16, cbm: 0.01, occupiedCbm: 0.004 });
     await SlotItem.create({ product, slot: alternative._id, qty: 4 });
