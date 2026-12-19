@@ -155,7 +155,8 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await page.waitForFunction(() => window.__copies.length === 1);
     const message = await page.evaluate(() => window.__copies[0]);
     assert.match(message, /Updated delivery address/);
-    assert.doesNotMatch(message, /Order-only address|LIVE-PROFILE-ADDRESS/);
+    assert.doesNotMatch(message, /Order-only address|LIVE-PROFILE-ADDRESS|Receiving hours/);
+    assert.match(message, /within the client's operating hours/);
     assert.equal(await page.getByRole('dialog', { name: 'Delivery' }).count(), 0);
     assert.equal(state.requests.filter(request => request.path === '/orders/' + id && request.method === 'GET').length, 1);
     assert.equal(state.requests.filter(request => request.method === 'PUT').length, 0);
@@ -172,11 +173,34 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     assert.equal(await page.evaluate(() => window.__copies.length), 0);
     await dialog.getByLabel('Recipient name', { exact: true }).fill('New receiver');
     await dialog.getByLabel('Primary phone', { exact: true }).fill('+971509998888');
+    await dialog.getByLabel('Internal delivery notes', { exact: true }).fill('Internal client comment');
+    await dialog.getByLabel('Note 1', { exact: true }).fill('Call reception on arrival.');
+    const preview = await dialog.getByLabel('Message preview').inputValue();
+    assert.doesNotMatch(preview, /Internal client comment/);
+    assert.match(preview, /Call reception on arrival/);
     await copy.click();
     await page.waitForFunction(() => window.__copies.length === 1);
-    assert.match(await page.evaluate(() => window.__copies[0]), /New receiver/);
+    const message = await page.evaluate(() => window.__copies[0]);
+    assert.match(message, /New receiver/);
+    assert.match(message, /Call reception on arrival/);
+    assert.doesNotMatch(message, /Internal client comment/);
     assert.equal(state.order.resolvedDelivery.savedToOrder, true);
+    assert.equal(state.order.resolvedDelivery.details.notes, 'Internal client comment');
     assert.equal(state.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/delivery-details')).length, 1);
+  });
+
+  await t.test('arrange pickup copies only courier instructions', async t => {
+    const { page, state } = await fixture(t, { packed: true });
+    state.order.courierPickup = { state: 'needs_pickup', plan: 'courier', nextAction: 'arrange_pickup', version: 1 };
+    await page.reload();
+    await page.getByRole('button', { name: 'Arrange pickup', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delivery' });
+    await dialog.getByRole('button', { name: 'Copy courier message', exact: true }).click();
+    await page.waitForFunction(() => window.__copies.length === 1);
+    const message = await page.evaluate(() => window.__copies[0]);
+    assert.match(message, /Order Recipient/);
+    assert.match(message, /within the client's operating hours/);
+    assert.doesNotMatch(message, /Receiving hours/);
   });
 
   await t.test('courier dialog offers explicit default saving without changing assignments', async t => {
@@ -316,7 +340,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     assert.equal(await page.getByLabel("Message preview").getAttribute("readonly"), "");
     assert.equal(await page.getByLabel("Recipient name", { exact: true }).count(), 0);
     assert.equal(await page.getByLabel("Primary phone", { exact: true }).count(), 0);
-    assert.equal(await page.getByLabel("Delivery notes", { exact: true }).count(), 0);
+    assert.equal(await page.getByLabel("Internal delivery notes", { exact: true }).count(), 0);
     assert.equal(await page.getByRole("link", { name: "View order and reservations" }).getAttribute("href"), `/admin/orders/${id}`);
     await page.getByRole("dialog").getByRole("button", { name: "Copy", exact: true }).click();
     await page.waitForFunction(() => window.__copies.length === 1);
@@ -672,7 +696,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await dialog.getByLabel('Primary phone', { exact: true }).fill('+971509998888');
     await dialog.getByLabel('Address', { exact: true }).fill('One-off address - ' + stage);
     await dialog.getByLabel('Google Maps location', { exact: true }).fill('https://maps.app.goo.gl/new-destination');
-    await dialog.getByLabel('Delivery notes', { exact: true }).fill('Call on arrival');
+    await dialog.getByLabel('Internal delivery notes', { exact: true }).fill('Call on arrival');
     await dialog.getByRole('button', { name: 'Save for this order', exact: true }).click();
     await page.waitForFunction(address => document.querySelector('textarea[aria-label="Message preview"]')?.value.includes(address), 'One-off address - ' + stage);
     await page.waitForFunction(() => ![...document.querySelectorAll('button')].some(button => button.textContent === 'Save for this order'));
@@ -688,7 +712,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await openCourierDetails(page);
     const dialog = page.getByRole('dialog');
     await dialog.getByText(`This order is ${status.toLowerCase()}. Its recorded delivery details are read-only.`, { exact: true }).waitFor();
-    for (const label of ['Recipient name', 'Primary phone', 'Address', 'Google Maps location', 'Delivery notes']) assert.equal(await dialog.getByLabel(label, { exact: true }).isDisabled(), true);
+    for (const label of ['Recipient name', 'Primary phone', 'Address', 'Google Maps location', 'Internal delivery notes']) assert.equal(await dialog.getByLabel(label, { exact: true }).isDisabled(), true);
     assert.equal(await dialog.getByRole('button', { name: 'Save for this order', exact: true }).count(), 0);
     assert.equal(state.requests.filter(request => request.method === 'PUT').length, 0);
   });
