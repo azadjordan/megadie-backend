@@ -85,14 +85,34 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
         const user = users.find(row => row._id === path.split('/').at(-1));
         return user ? reply({ data: user }) : reply({ message: 'User not found' }, 404);
       }
-      if ((path === '/invoices' || path === '/payments') && method === 'GET') return reply({ data: [], pagination: pagination(Number(query.page) || 1, Number(query.limit) || 20, 120) });
+      if ((path === '/invoices' || path === '/payments') && method === 'GET') {
+        let rows = [];
+        if (state.scopedRecords) {
+          const customer = users.find(user => user._id === query.user);
+          const prefix = query.user === beta._id ? 'BETA' : 'ALPHA';
+          if (query.user === beta._id) await state.scopeGate;
+          const invoice = { _id: id(prefix === 'BETA' ? 502 : 501), invoiceNumber: `${prefix}-CLIENT-INVOICE`, user: customer, status: 'Issued', source: 'Manual', paymentStatus: 'Unpaid', amountMinor: 10000, balanceDueMinor: 10000, currency: 'AED', minorUnitFactor: 100 };
+          rows = path === '/invoices' ? [invoice] : [{ _id: id(prefix === 'BETA' ? 602 : 601), user: customer, invoice, amountMinor: 100, paymentMethod: 'Cash', paymentDate: '2026-12-01' }];
+        }
+        return reply({ data: rows, pagination: pagination(Number(query.page) || 1, Number(query.limit) || 20, state.scopedRecords ? rows.length : 120) });
+      }
       if (path === '/invoices/manual' && method === 'POST') {
         if (body.quoteId === quoteId) state.quote = { ...state.quote, manualInvoiceId: id(599), updatedAt: '2026-12-01T12:00:00Z' };
         return reply({ data: { _id: id(599), user: body.userId }, message: 'Manual invoice created.' }, 201);
       }
       if (path === '/invoices/summary') return reply({ unpaidTotalMinor: query.user === beta._id ? 5000 : 10000, unpaidCount: 1, overdueCount: 0, currency: 'AED', minorUnitFactor: 100 });
       if (path.startsWith('/invoices/soa/') || path.startsWith('/invoices/outstanding-balance/')) return route.fulfill({ status: 200, headers, contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF' });
-      if (path.startsWith('/analytics/')) return reply({ data: { scope: { customer: users.find(user => user._id === query.customerId) || null }, range: { from: query.from, to: query.to }, metrics: {}, customers: [], skus: [] } });
+      if (path.startsWith('/analytics/')) {
+        const customer = users.find(user => user._id === query.customerId) || null;
+        const prefix = customer?._id === beta._id ? 'BETA' : 'ALPHA';
+        if (state.scopedRecords && query.customerId === beta._id && path !== '/analytics/overview') await state.scopeGate;
+        return reply({ data: {
+          scope: { customer }, range: { from: query.from, to: query.to }, metrics: {},
+          customers: state.scopedRecords ? [{ customer, ordersCount: 1 }] : [],
+          skus: state.scopedRecords ? [{ sku: `${prefix}-CLIENT-SKU` }] : [],
+          charity: state.scopedRecords ? { breakdown: [{ key: prefix, label: `${prefix}-CLIENT-DONATION` }] } : {},
+        } });
+      }
       if (path === `/quotes/${quoteId}`) return reply({ data: state.quote });
       if (path === `/quotes/admin/${quoteId}/owner` && method === 'PUT') {
         state.quote = { ...state.quote, user: users.find(row => row._id === body.user), updatedAt: '2026-12-01T11:00:00Z' };
@@ -126,6 +146,39 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
     t.after(() => { assert.deepEqual(state.unexpected, []); assert.deepEqual(state.errors, []); });
     return { page, state };
   }
+
+  await t.test('billing and analytics hide previous client results until the new scope arrives', async t => {
+    const { page, state } = await fixture(t);
+    state.scopedRecords = true;
+    let release;
+    function holdScope() {
+      state.scopeGate = new Promise(resolve => { release = resolve; });
+    }
+    t.after(() => release?.());
+    for (const [path, pickerId] of [['invoices', 'invoices-user'], ['payments', 'payments-user']]) {
+      holdScope();
+      await page.goto(`${origin}/admin/${path}?user=${alpha._id}`);
+      const oldRow = page.locator('table').getByText('ALPHA-CLIENT-INVOICE', { exact: true });
+      await oldRow.waitFor();
+      await choose(page, pickerId, 'purchases@topstar', beta);
+      try {
+        assert.equal(await oldRow.isVisible(), false, `${path} still displays the previous customer's record`);
+      } finally { release(); }
+      await page.locator('table').getByText('BETA-CLIENT-INVOICE', { exact: true }).waitFor();
+    }
+    holdScope();
+    await page.goto(`${origin}/admin/analytics?customerId=${alpha._id}`);
+    const oldMarkers = ['ALPHA-CLIENT-SKU', 'ALPHA-CLIENT-DONATION', alpha.email];
+    for (const marker of oldMarkers) await page.locator('table').getByText(marker, { exact: true }).waitFor();
+    await choose(page, 'analytics-customer', 'purchases@topstar', beta);
+    await page.getByText(`Performance for ${beta.name} - ${beta.email} in this period.`, { exact: false }).waitFor();
+    try {
+      for (const marker of oldMarkers) assert.equal(await page.locator('table').getByText(marker, { exact: true }).isVisible(), false);
+    } finally { release(); }
+    await page.locator('table').getByText('BETA-CLIENT-SKU', { exact: true }).waitFor();
+    await page.locator('table').getByText('BETA-CLIENT-DONATION', { exact: true }).waitFor();
+    await page.locator('table').getByText(beta.email, { exact: true }).waitFor();
+  });
 
   await t.test('invoice filter restores a saved client, supports keyboard, pagination, retries and current search responses', async t => {
     const { page, state } = await fixture(t);
