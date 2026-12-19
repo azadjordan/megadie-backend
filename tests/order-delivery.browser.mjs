@@ -30,7 +30,7 @@ async function openCourierDetails(page) {
 test("order delivery browser flow", { timeout: 120000 }, async (t) => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
-  async function fixture(t, { legacy = false, mobile = false, status = "Shipping", locationOnly = false, assignedTo = "Ahmed", preparationMode = "prepare_deliver", packed = false, out = false, returned = false } = {}) {
+  async function fixture(t, { legacy = false, mobile = false, status = "Shipping", locationOnly = false, assignedTo = "Ahmed", preparationMode = "prepare_deliver", packing = false, packed = false, out = false, returned = false } = {}) {
     const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1400, height: 1000 } });
     t.after(() => context.close());
     await context.addInitScript(() => {
@@ -47,7 +47,8 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
         orderItems: [{ product: "p1", sku: "SKU1", productName: "Grosgrain ribbon", qty: 4, unitPrice: 10 }], totalPrice: 40, allocationStatus: "Allocated", invoice: null,
         resolvedDelivery: { details: locationOnly ? { address: details.address, googleMapsUrl: details.googleMapsUrl } : { ...details }, savedToOrder: !legacy, revision: legacy ? 0 : 1, missingFields: locationOnly ? ["contactName", "phoneNumber"] : [] } },
     };
-    if (packed) Object.assign(state.order, { packingSentAt: '2026-11-16T08:00:00Z', packedAt: '2026-11-16T09:00:00Z' });
+    if (packing || packed) state.order.packingSentAt = '2026-11-16T08:00:00Z';
+    if (packed) state.order.packedAt = '2026-11-16T09:00:00Z';
     if (out || returned) state.order.deliveryMovement = { departedAt: '2026-11-16T10:00:00Z', ...(returned ? { returnedAt: '2026-11-16T11:00:00Z' } : {}) };
     state.customer = { ...state.order.user, email: "client@test.invalid", deliveryContactName: "", deliveryPhoneNumber: "" };
     const sheet = () => ({ orderId: id, orderNumber: state.order.orderNumber, status: state.order.status,
@@ -94,6 +95,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
       if (path === "/packing/workers") return reply({ data: state.workers || [] });
       if (path === '/orders/work-summary') return reply({ data: {} });
       if (path === '/orders' && method === 'GET') return reply({ data: [state.order], pagination: { page: 1, totalPages: 1, total: 1, limit: 20 } });
+      if (path === '/packing/evidence/history' && method === 'GET') return reply({ data: { orderNumber: state.order.orderNumber, events: [] } });
       if (path === `/packing/orders/${id}`) return reply({ data: packingSheet() });
       if (path === `/packing/orders/${id}/send` && method === 'POST') {
         const body = request.postDataJSON();
@@ -143,6 +145,39 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     await page.getByText(state.order.orderNumber, { exact: true }).waitFor();
     return { page, state };
   }
+
+  for (const stage of ['packing', 'packed']) await t.test(`orders list copies the latest courier message while ${stage}`, async t => {
+    const { page, state } = await fixture(t, { packing: true, packed: stage === 'packed', mobile: stage === 'packing' });
+    state.order.resolvedDelivery.details.address = 'Updated delivery address';
+    state.order.resolvedDelivery.details.googleMapsUrl = '';
+    await page.getByRole('button', { name: /^More actions for / }).click();
+    await page.getByRole('menuitem', { name: 'Copy courier message', exact: true }).click();
+    await page.waitForFunction(() => window.__copies.length === 1);
+    const message = await page.evaluate(() => window.__copies[0]);
+    assert.match(message, /Updated delivery address/);
+    assert.doesNotMatch(message, /Order-only address|LIVE-PROFILE-ADDRESS/);
+    assert.equal(await page.getByRole('dialog', { name: 'Delivery' }).count(), 0);
+    assert.equal(state.requests.filter(request => request.path === '/orders/' + id && request.method === 'GET').length, 1);
+    assert.equal(state.requests.filter(request => request.method === 'PUT').length, 0);
+  });
+
+  await t.test('orders list reviews incomplete courier details before copying', async t => {
+    const { page, state } = await fixture(t, { legacy: true, locationOnly: true, packing: true });
+    await page.getByRole('button', { name: /^More actions for / }).click();
+    await page.getByRole('menuitem', { name: 'Copy courier message', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delivery' });
+    const copy = dialog.getByRole('button', { name: 'Save & Copy', exact: true });
+    await copy.waitFor();
+    assert.equal(await copy.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__copies.length), 0);
+    await dialog.getByLabel('Recipient name', { exact: true }).fill('New receiver');
+    await dialog.getByLabel('Primary phone', { exact: true }).fill('+971509998888');
+    await copy.click();
+    await page.waitForFunction(() => window.__copies.length === 1);
+    assert.match(await page.evaluate(() => window.__copies[0]), /New receiver/);
+    assert.equal(state.order.resolvedDelivery.savedToOrder, true);
+    assert.equal(state.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/delivery-details')).length, 1);
+  });
 
   await t.test('courier dialog offers explicit default saving without changing assignments', async t => {
     const { page, state } = await fixture(t, { packed: true, mobile: true });
