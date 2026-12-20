@@ -269,7 +269,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     expectOK(await assign(f, { deliveryDetails: { googleMapsUrl: '' } }));
   });
 
-  await t.test("work queues count all assigned orders, paginate independently and derive partial progress", async () => {
+  await t.test("work queues count all active assigned orders, paginate independently and derive partial progress", async () => {
     const queueWorker = await makeUser("QueueWorker", { isWorker: true });
     const product = new mongoose.Types.ObjectId();
     const slot = new mongoose.Types.ObjectId();
@@ -293,7 +293,8 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     assert.equal(groups.to_pack.data.length, 12);
     assert.equal(groups.to_pack.pagination.hasNext, true);
     assert.equal(groups.ready_delivery.pagination.total, 2);
-    assert.equal(groups.ready_handoff.pagination.total, 1);
+    // Completed packing-only work leaves the worker’s active queue.
+    assert.equal(groups.ready_handoff.pagination.total, 0);
     assert.deepEqual(groups.to_pack.data[0].summary, { totalItems: 1, collectedItems: 0, inProgressItems: 1, needsHelp: true, totalUnits: 10, pickedUnits: 6, remainingUnits: 4 });
     assert.equal(groups.to_pack.data[0].label, "Client — 0");
     assert.doesNotMatch(JSON.stringify(groups), /unitPrice|email|password/);
@@ -310,7 +311,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     const moved = await api("/packing/orders?view=board&to_packPage=2", { actor: queueWorker });
     assert.equal(moved.body.groups.to_pack.pagination.page, 1);
     assert.equal(moved.body.groups.to_pack.pagination.total, 12);
-    assert.equal(moved.body.groups.ready_handoff.pagination.total, 2);
+    assert.equal(moved.body.groups.ready_handoff.pagination.total, 0);
   });
 
   await t.test("worker accounts use staff sessions and cannot access customer prices or admin APIs", async () => {
@@ -508,7 +509,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     expectOK(await action(f, "pick", { allocationId: f.allocationId, pickedQty: 10 }));
     expectOK(await action(f, "packed"));
     await Order.updateOne({ _id: f.order._id }, { $set: { invoice: new mongoose.Types.ObjectId() } });
-    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { deliveredBy: "Courier" } }));
+    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 10);
     const preview = (await api(`/orders/${f.order._id}/delete-preview`)).body.data;
@@ -539,7 +540,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
   await t.test("packed gate, admin reopen and delivery/finalization work exactly once", async () => {
     const f = await fixture(); expectOK(await send(f));
     assert.equal((await action(f, "packed")).status, 409);
-    assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { deliveredBy: "Courier" } })).status, 409);
+    assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } })).status, 409);
     expectOK(await action(f, "pick", { allocationId: f.allocationId, pickedQty: 10 }));
     expectOK(await action(f, "packed"));
     assert.equal((await action(f, "correct", { allocationId: f.allocationId, pickedQty: 0, confirmedReturn: true })).status, 409);
@@ -548,7 +549,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     assert.equal((await OrderAllocation.findById(f.allocation._id)).pickedQty, 10);
     expectOK(await action(f, "packed"));
     await Order.updateOne({ _id: f.order._id }, { $set: { invoice: new mongoose.Types.ObjectId() } });
-    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { deliveredBy: "Courier" } }));
+    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 10);

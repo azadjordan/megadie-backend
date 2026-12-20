@@ -48,21 +48,34 @@ test('private work history, durable credit, expiry and corrections', { skip: !ur
   });
   const history = async (actor = driver, params = 'period=today') => { const response = await api(`/packing/recent-work?${params}`, actor); assert.equal(response.status, 200, JSON.stringify(response.body)); return response.body; };
   let position = 1;
-  async function fixture({ packActor = packer, packWorker = packer } = {}) {
+  async function makeSlot() {
+    const index = position++ - 1;
+    return Slot.create({ store: 'AE1', unit: String.fromCharCode(65 + Math.floor(index / 16)), position: index % 16 + 1, cbm: 1000, occupiedCbm: 100 });
+  }
+  async function fixture({ packActor = packer, packWorker = packer, deliveryWorker = driver, split = false } = {}) {
     const p = new mongoose.Types.ObjectId();
     await Product.collection.insertOne({ _id: p, name: 'Ribbon', sku: `RIB-${p}`, packingUnit: '100yd Roll', cbm: 1 });
-    const slot = await Slot.create({ store: 'AE1', unit: 'A', position: position++, cbm: 1000, occupiedCbm: 100 });
+    const slot = await makeSlot();
     await SlotItem.collection.insertOne({ product: p, slot: slot._id, qty: 100, cbm: 100 });
     const order = await Order.create({ user: customer._id, status: 'Shipping', orderItems: [{ product: p, sku: `RIB-${p}`, productName: 'Ribbon at completion', qty: 10, unitPrice: 12 }], totalPrice: 120, allocationStatus: 'Allocated' });
-    const allocation = await OrderAllocation.create({ order: order._id, product: p, slot: slot._id, qty: 10, by: admin._id });
+    const allocation = await OrderAllocation.create({ order: order._id, product: p, slot: slot._id, qty: split ? 4 : 10, by: admin._id });
     const f = { order, p, allocation, slot };
+    if (split) {
+      f.secondSlot = await makeSlot();
+      await SlotItem.collection.insertOne({ product: p, slot: f.secondSlot._id, qty: 100, cbm: 100 });
+      f.secondAllocation = await OrderAllocation.create({ order: order._id, product: p, slot: f.secondSlot._id, qty: 6, by: admin._id });
+    }
     const before = await packing(f);
     ok(await api(`/packing/orders/${order._id}/send`, admin, 'POST', { workerId: String(packWorker._id), preparationMode: 'prepare_only', deliveryDetails: { contactName: 'PRIVATE RECIPIENT', address: 'PRIVATE ADDRESS', phoneNumber: '+971509999999', googleMapsUrl: 'https://maps.google.com/?q=private', notes: 'PRIVATE NOTE' }, expectedRevision: before.version, expectedDeliveryRevision: before.deliveryRevision }));
     let view = await packing(f, packWorker);
-    ok(await api(`/packing/orders/${order._id}/pick`, packWorker, 'POST', { expectedRevision: view.version, allocationId: String(allocation._id), pickedQty: 10 }));
+    ok(await api(`/packing/orders/${order._id}/pick`, packWorker, 'POST', { expectedRevision: view.version, allocationId: String(allocation._id), pickedQty: allocation.qty }));
+    if (f.secondAllocation) {
+      view = await packing(f, packWorker);
+      ok(await api(`/packing/orders/${order._id}/pick`, packWorker, 'POST', { expectedRevision: view.version, allocationId: String(f.secondAllocation._id), pickedQty: f.secondAllocation.qty }));
+    }
     view = await packing(f, packWorker);
-    ok(await api(`/packing/orders/${order._id}/packed`, packActor, 'POST', { expectedRevision: view.version }));
-    ok(await api(`/packing/deliveries/${order._id}/assignment`, admin, 'POST', { workerId: String(driver._id), expectedRevision: (await task(f)).version }));
+    f.packedResult = ok(await api(`/packing/orders/${order._id}/packed`, packActor, 'POST', { expectedRevision: view.version }));
+    ok(await api(`/packing/deliveries/${order._id}/assignment`, admin, 'POST', { workerId: String(deliveryWorker._id), expectedRevision: (await task(f)).version }));
     return f;
   }
   const assertPrivate = data => {
@@ -259,4 +272,76 @@ test('private work history, durable credit, expiry and corrections', { skip: !ur
     assert.ok(!(await history()).data.some(card => card.orderId === String(f.order._id)));
   });
 
+  await t.test('picked slots survive packed, delivery and completed views and remain frozen after the warehouse changes', async () => {
+    const owner = await makeUser('SlotHistoryPacker', { isWorker: true });
+    const f = await fixture({ packActor: owner, packWorker: owner, deliveryWorker: owner, split: true });
+    const expected = [{ sku: `RIB-${f.p}`, slot: f.slot.label, qty: 4 }, { sku: `RIB-${f.p}`, slot: f.secondSlot.label, qty: 6 }];
+    const assertSources = view => {
+      assert.deepEqual(view.pickedFrom, expected);
+      assert.ok(view.items.every(item => !item.allocations?.length && !item.alternatives?.length));
+    };
+    assertSources(f.packedResult);
+    const packed = await packing(f, owner);
+    assert.equal(packed.scope, 'packed-handoff');
+    assertSources(packed);
+    assertSources(await task(f, owner));
+    assert.deepEqual((await WorkerWork.findOne({ order: f.order._id, type: 'packed' }).lean()).pickedFrom, expected);
+    assertSources(ok(await move(f, 'departed', owner)));
+    const received = ok(await move(f, 'delivered', owner));
+    assert.equal(received.scope, 'recent-work');
+    assertSources(received);
+    assertPrivate(received);
+    await Slot.collection.updateOne({ _id: f.slot._id }, { $set: { label: 'RENAMED-SLOT' } });
+    await OrderAllocation.updateMany({ order: f.order._id }, { $set: { status: 'Deducted' } });
+    await Order.updateOne({ _id: f.order._id }, { $set: { stockFinalizedAt: new Date() } });
+    assertSources(await packing(f, owner));
+    assertSources(await task(f, owner));
+    const recent = (await history(owner)).data.find(card => card.orderId === String(f.order._id));
+    assertSources(recent);
+    assert.deepEqual((await WorkerWork.findOne({ order: f.order._id, type: 'delivered' }).lean()).pickedFrom, expected);
+    assert.equal((await api(`/packing/orders/${f.order._id}`, outsider)).status, 403);
+  });
+
+  await t.test('older receipts reconstruct their original picks without writing or using mismatched quantities', async () => {
+    const owner = await makeUser('LegacySlotPacker', { isWorker: true });
+    const f = await fixture({ packActor: owner, packWorker: owner, deliveryWorker: owner, split: true });
+    await WorkerWork.updateOne({ order: f.order._id, type: 'packed' }, { $unset: { pickedFrom: '' } });
+    const expected = [{ sku: `RIB-${f.p}`, slot: f.slot.label, qty: 4 }, { sku: `RIB-${f.p}`, slot: f.secondSlot.label, qty: 6 }];
+    assert.deepEqual((await packing(f, owner)).pickedFrom, expected);
+    assert.deepEqual((await task(f, owner)).pickedFrom, expected);
+    assert.deepEqual((await history(owner)).data.find(card => card.orderId === String(f.order._id)).pickedFrom, expected);
+    assert.equal((await WorkerWork.findOne({ order: f.order._id, type: 'packed' }).lean()).pickedFrom, undefined);
+    await OrderAllocation.updateOne({ _id: f.allocation._id }, { $set: { pickedQty: 3 } });
+    assert.deepEqual((await packing(f, owner)).pickedFrom, []);
+    assert.deepEqual((await history(owner)).data.find(card => card.orderId === String(f.order._id)).pickedFrom, []);
+  });
+
+  await t.test('packing review remains available while waiting and for three days after another worker delivers', async () => {
+    const owner = await makeUser('WaitingSlotPacker', { isWorker: true });
+    const f = await fixture({ packActor: owner, packWorker: owner, split: true });
+    const original = await WorkerWork.findOne({ order: f.order._id, type: 'packed' }).lean();
+    const oldDate = new Date(Date.now() - 6 * 86400000);
+    await Order.updateOne({ _id: f.order._id }, { $set: { packedAt: oldDate, packingSentAt: oldDate } });
+    await WorkerWork.updateOne({ _id: original._id }, { $set: { completedAt: oldDate } });
+    const review = await history(owner, 'period=packedReview');
+    const waiting = review.data.find(card => card.orderId === String(f.order._id));
+    assert.equal(waiting.reviewStatus, 'awaiting-delivery');
+    assert.equal(waiting.customerName, undefined);
+    assert.deepEqual(waiting.pickedFrom, original.pickedFrom);
+    assert.ok(+new Date(waiting.expiresAt) > Date.now());
+    assertPrivate(await packing(f, owner));
+    assert.deepEqual((await packing(f, owner)).pickedFrom, original.pickedFrom);
+    assert.equal((await task(f, driver)).pickedFrom, undefined);
+    assert.equal((await history(driver, 'period=packedReview')).data.some(card => card.orderId === String(f.order._id)), false);
+    ok(await move(f, 'departed'));
+    const received = ok(await move(f, 'delivered'));
+    assert.equal(received.pickedFrom, undefined);
+    const completed = (await history(owner, 'period=packedReview')).data.find(card => card.orderId === String(f.order._id));
+    assert.equal(completed.reviewStatus, 'delivered');
+    assert.deepEqual(completed.pickedFrom, original.pickedFrom);
+    assert.deepEqual((await packing(f, owner)).pickedFrom, original.pickedFrom);
+    const future = new Date(Date.now() + 4 * 86400000);
+    assert.equal((await listWorkerWork(owner, { period: 'packedReview' }, future)).data.some(card => card.orderId === String(f.order._id)), false);
+    await assert.rejects(getWorkerWorkOrder(String(f.order._id), owner, {}, future), error => error.statusCode === 403);
+  });
 });

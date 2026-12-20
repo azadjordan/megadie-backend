@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
 
 // Company-owned work receipts, independent of mutable assignments and orders.
-// Never store destinations, phone numbers, prices, notes or stock locations here.
+// Store only historical picked labels and quantities, never live stock details,
+// destinations, phone numbers, prices or notes.
 const schema = new mongoose.Schema({
   order: { type: mongoose.Schema.Types.ObjectId, required: true },
   type: { type: String, enum: ['packed', 'delivered'], required: true },
@@ -16,6 +17,7 @@ const schema = new mongoose.Schema({
   customerName: { type: String, required: true },
   label: { type: String, required: true },
   items: { type: [{ sku: String, name: String, qty: Number, unit: String }], default: [], _id: false },
+  pickedFrom: { type: [{ sku: String, slot: String, qty: Number }], default: undefined, _id: false },
   active: { type: Boolean, default: true },
   voidedAt: Date,
   voidReason: { type: String, enum: ['reopened', 'delivery_corrected', 'reshelved'] },

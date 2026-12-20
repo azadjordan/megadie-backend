@@ -10,6 +10,7 @@ import { canReadDelivery, deliveryWorkerId, deliveryWorkerFilter, setDeliveryWor
 import { getOrderMovement } from './orderMovement.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { getWorkerWorkOrder } from './workerWork.js';
+import { recordedPackingSources } from './workerPickHistory.js';
 import { stockReturnLockReason } from './stockReturnState.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
@@ -40,7 +41,9 @@ export async function getDeliveryTask(orderId, actor) {
   }
   // Recheck the loaded snapshot in case completion raced the first read.
   if (!actor.isAdmin && order.status !== 'Shipping') return getWorkerWorkOrder(orderId, actor, { version: order.reservationRevision || 0, status: order.status });
-  return deliveryTaskView(order, actor);
+  const task = await deliveryTaskView(order, actor);
+  const pickedFrom = await recordedPackingSources(order, actor);
+  return pickedFrom === undefined ? task : { ...task, pickedFrom };
 }
 
 // Share the same permissions/readiness with the batch-loaded active-work feed.

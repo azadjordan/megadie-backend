@@ -8,9 +8,11 @@ import { ReservationError } from './orderReservations.js';
 import { reservationId as id } from './orderReservationPlan.js';
 import { buildCartonLabel } from './orderDelivery.js';
 import { dubaiDayStart, dubaiMonthStart, workWindow, workerWorkExpiresAt } from './workerWorkWindow.js';
+import { buildPickedSources, readPickedSources, recordedPackingSources, samePickedContents, samePackingCompletion } from './workerPickHistory.js';
 
 const reject = (message, status = 400) => { throw new ReservationError(message, status); };
 const historySelection = '+packingActivity +deliveryHistory +reservationRevision';
+const custodyEvents = new Set(['delivered', 'collected', 'departed', 'returned', 'reshelved', 'corrected']);
 
 async function snapshot(order, session, historical = false) {
   const customer = order.user?.name ? order.user : await User.findById(id(order.user)).select('name').session(session).lean();
@@ -27,12 +29,16 @@ async function snapshot(order, session, historical = false) {
   };
 }
 
-export async function recordWorkerWork({ order, type, worker, actor, event, session, evidenceMode }) {
+export async function recordWorkerWork({ order, type, worker, actor, event, session, evidenceMode, pickedRows }) {
   if (!worker) return; // Manual preparation/customer collection is not worker credit.
   const sourceKey = `${id(order)}:${type}:${id(event)}`;
+  const pickedFrom = type === 'packed'
+    ? (pickedRows ? buildPickedSources(order, pickedRows) : await readPickedSources(order, session))
+    : await recordedPackingSources(order, { _id: worker }, session);
   await WorkerWork.updateOne({ sourceKey }, { $setOnInsert: {
     ...await snapshot(order, session), type, worker: id(worker), actor: id(actor),
     completedAt: event.at, sourceKey, active: true, ...(evidenceMode ? { evidenceMode } : {}),
+    ...(pickedFrom !== undefined ? { pickedFrom } : {}),
   } }, { upsert: true, session });
   return sourceKey;
 }
@@ -50,7 +56,7 @@ async function legacyRecords(order, session = null) {
   }
   // Completion time comes from the audit event. Older stock-finalization saves
   // could overwrite order.deliveredAt. A later custody event invalidates it.
-  const delivered = (order.deliveryHistory || []).filter(e => ['delivered', 'collected', 'departed', 'returned', 'reshelved', 'corrected'].includes(e.action)).at(-1);
+  const delivered = (order.deliveryHistory || []).filter(e => custodyEvents.has(e.action)).at(-1);
   if (order.status === 'Delivered' && delivered?.action === 'delivered' && delivered.worker && delivered.actor && delivered.method === 'company' && Number.isFinite(+new Date(delivered.at))) {
     events.push({ type: 'delivered', worker: id(delivered.worker), actor: id(delivered.actor), event: delivered });
   }
@@ -104,6 +110,8 @@ function groupRecords(records, admin = false, now = new Date(), expiredPhotos) {
     if (!groups.has(key)) groups.set(key, {
       orderId: key, orderNumber: row.orderNumber, customerName: row.customerName, label: row.label,
       items: row.items.map(item => ({ sku: item.sku, name: item.name, qty: item.qty, unit: item.unit || 'units' })),
+      ...(Array.isArray(row.pickedFrom) ? { pickedFrom: row.pickedFrom } : {}),
+      ...(row.reviewUntil ? { reviewUntil: row.reviewUntil, reviewStatus: row.reviewStatus } : {}),
       work: [], version: row.orderRevision || 0,
     });
     const card = groups.get(key);
@@ -119,11 +127,68 @@ function groupRecords(records, admin = false, now = new Date(), expiredPhotos) {
   return [...groups.values()].map(card => {
     const cartonReference = card.orderNumber.split('-').at(-1);
     const showName = admin || +new Date(card.work[0].completedAt) >= +dubaiDayStart(now);
-    const { customerName, label, ...safe } = card;
+    const { customerName, label, reviewUntil, ...safe } = card;
     return { ...safe, cartonReference, ...(showName ? { customerName, label } : {}),
       totalItems: card.items.length, totalUnits: card.items.reduce((sum, item) => sum + item.qty, 0),
-      ...(admin ? {} : { expiresAt: new Date(Math.min(...card.work.map(work => +new Date(work.expiresAt)))), privacyRefreshAt: new Date(+dubaiDayStart(now) + 86400000) }),
+      ...(admin ? {} : { expiresAt: reviewUntil || new Date(Math.min(...card.work.map(work => +new Date(work.expiresAt)))), privacyRefreshAt: new Date(+dubaiDayStart(now) + 86400000) }),
     };
+  });
+}
+
+// Older receipts may lack the frozen pick list. Read only the still-matching
+// completion; never substitute the allocations from a later packing cycle.
+async function withPickedHistory(card, worker, session = null) {
+  if (Array.isArray(card.pickedFrom)) return card;
+  const latest = card.work[0];
+  const unavailable = latest.type === 'packed' ? { ...card, pickedFrom: [] } : card;
+  if (!latest.active) return unavailable;
+  const order = await Order.findById(card.orderId).select('packingSentAt packingWorker packedAt packedBy status orderItems +deliveryHistory +reservationRevision').session(session).lean();
+  if (!order || !samePickedContents(card.items, order.orderItems)) return unavailable;
+  if (latest.type === 'packed') {
+    if (!samePackingCompletion(latest.completedAt, order.packedAt)) return unavailable;
+    return { ...card, pickedFrom: await readPickedSources(order, session) };
+  }
+  const delivered = (order.deliveryHistory || []).filter(event => custodyEvents.has(event.action)).at(-1);
+  if (order.status !== 'Delivered' || delivered?.action !== 'delivered' || id(delivered.worker) !== id(worker)
+      || !samePackingCompletion(delivered.at, latest.completedAt)) return unavailable;
+  const pickedFrom = await recordedPackingSources(order, { _id: worker }, session);
+  return pickedFrom === undefined ? unavailable : { ...card, pickedFrom };
+}
+
+// A packed carton can remain in the warehouse or with a courier for longer
+// than the packing receipt's usual three-day window. Only the worker who
+// owns that still-current packing receipt can review it until delivery and
+// for the existing three calendar days after delivery.
+async function packedReviewRecords(worker, now, orderId, session = null) {
+  const window = workWindow('last3', now);
+  const orders = await Order.find({
+    ...(orderId ? { _id: orderId } : {}),
+    packingSentAt: { $ne: null }, packedAt: { $ne: null },
+    $or: [
+      { status: 'Shipping' },
+      { status: 'Delivered', $or: [
+        { deliveredAt: { $gte: window.start } },
+        { deliveryHistory: { $elemMatch: { action: { $in: ['delivered', 'collected'] }, at: { $gte: window.start } } } },
+      ] },
+    ],
+  }).select('status packedAt packedBy packingWorker packingHandoverAt packingSentAt deliveredAt orderNumber user orderItems +packingActivity +deliveryHistory +reservationRevision').limit(10001).session(session).lean();
+  if (orders.length > 10000) reject('Too many packed orders to review.', 422);
+  const receipts = await WorkerWork.find({ order: { $in: orders.map(order => order._id) }, worker, type: 'packed', active: true }).session(session).lean();
+  const credited = new Set(receipts.map(receipt => id(receipt.order)));
+  const legacyCandidates = orders.filter(order => id(order.packingWorker) === id(worker) && !credited.has(id(order)));
+  const covered = new Set((await WorkerWork.find({ order: { $in: legacyCandidates.map(order => order._id) }, type: 'packed' }).select('order').session(session).lean()).map(receipt => id(receipt.order)));
+  for (const order of legacyCandidates) {
+    if (!covered.has(id(order))) receipts.push(...(await legacyRecords(order, session)).filter(receipt => receipt.type === 'packed' && id(receipt.worker) === id(worker)));
+  }
+  const byOrder = new Map(orders.map(order => [id(order), order]));
+  return receipts.flatMap(receipt => {
+    const order = byOrder.get(id(receipt.order));
+    if (!order || !samePackingCompletion(order.packedAt, receipt.completedAt) || +new Date(receipt.completedAt) >= +window.end) return [];
+    if (order.status === 'Shipping') return [{ ...receipt, reviewStatus: 'awaiting-delivery', reviewUntil: new Date(+dubaiDayStart(now) + 86400000) }];
+    const delivered = (order.deliveryHistory || []).filter(event => custodyEvents.has(event.action)).at(-1);
+    const completedAt = delivered ? (['delivered', 'collected'].includes(delivered.action) ? delivered.at : null) : order.deliveredAt;
+    if (!completedAt || +new Date(completedAt) < +window.start || +new Date(completedAt) >= +window.end) return [];
+    return [{ ...receipt, reviewStatus: 'delivered', reviewUntil: workerWorkExpiresAt(completedAt) }];
   });
 }
 
@@ -132,8 +197,9 @@ export async function listWorkerWork(actor, query = {}, now = new Date()) {
   if (Object.keys(query).some(key => !allowed.includes(key)) || Object.values(query).some(value => typeof value !== 'string')) reject('Unsupported work-history filter.');
   const worker = actor.isAdmin ? query.workerId : id(actor);
   if (!mongoose.isValidObjectId(worker)) reject('Choose a worker account.');
-  if (!actor.isAdmin && !['today', 'yesterday', 'dayBeforeYesterday'].includes(query.period || 'today')) reject('Choose Today, Yesterday or Day before yesterday.');
-  let window = workWindow(query.period || 'today', now);
+  if (!actor.isAdmin && !['today', 'yesterday', 'dayBeforeYesterday', 'packedReview'].includes(query.period || 'today')) reject('Choose Today, Yesterday, Day before yesterday or Packed orders.');
+  const packedReview = !actor.isAdmin && query.period === 'packedReview';
+  let window = workWindow(packedReview ? 'last3' : query.period || 'today', now);
   if (actor.isAdmin && (query.from || query.to)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(query.from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(query.to || '')) reject('Choose both report dates.');
     const start = new Date(`${query.from}T00:00:00+04:00`), end = new Date(+new Date(`${query.to}T00:00:00+04:00`) + 86400000);
@@ -144,7 +210,7 @@ export async function listWorkerWork(actor, query = {}, now = new Date()) {
   }
   if (!window) reject('Choose Today, Yesterday or Last 7 days.');
   if (query.page && !/^[1-9]\d{0,4}$/.test(query.page)) reject('Invalid work page.');
-  const records = await receiptsFor({ worker, ...window });
+  const records = packedReview ? await packedReviewRecords(worker, now) : await receiptsFor({ worker, ...window });
   const photoSources = actor.isAdmin ? records.filter(row => row.evidenceMode === 'photos').map(row => row.sourceKey) : [];
   const expiredPhotos = photoSources.length ? new Set(await WorkerEvidence.distinct('sourceKey', {
     sourceKey: { $in: photoSources }, expiresAt: { $lte: now },
@@ -156,7 +222,8 @@ export async function listWorkerWork(actor, query = {}, now = new Date()) {
   const monthlyDelivered = new Set(monthlyRecords.filter(row => row.active && row.type === 'delivered').map(row => id(row.order))).size;
   const page = Math.min(Number(query.page) || 1, Math.max(1, Math.ceil(cards.length / 12)));
   const counts = { packed: records.filter(r => r.active && r.type === 'packed').length, delivered: records.filter(r => r.active && r.type === 'delivered').length };
-  return { data: cards.slice((page - 1) * 12, page * 12), counts, period: query.period || 'today',
+  const data = await Promise.all(cards.slice((page - 1) * 12, page * 12).map(card => withPickedHistory(card, worker)));
+  return { data, counts, period: query.period || 'today',
     monthly: { month: new Date(+monthStart + 14400000).toISOString().slice(0, 7), delivered: monthlyDelivered },
     window: { ...window, timezone: 'Asia/Dubai' }, checkedAt: now, refreshAt: new Date(+dubaiDayStart(now) + 86400000),
     pagination: { page, total: cards.length, hasNext: page * 12 < cards.length },
@@ -179,9 +246,11 @@ function readOnlyPackingFields(items, complete = true) {
 }
 
 export async function getWorkerWorkOrder(orderId, actor, { session = null, version = 0, status } = {}, now = new Date()) {
-  const records = await receiptsFor({ worker: actor._id, orderId, ...workWindow('last3', now), session });
-  const card = groupRecords(records, false, now)[0];
-  if (!card) reject('This completed task is no longer available to your account.', 403);
+  let records = await receiptsFor({ worker: actor._id, orderId, ...workWindow('last3', now), session });
+  if (!records.length) records = await packedReviewRecords(actor._id, now, orderId, session);
+  const grouped = groupRecords(records, false, now)[0];
+  if (!grouped) reject('This completed task is no longer available to your account.', 403);
+  const card = await withPickedHistory(grouped, actor._id, session);
   return { ...card, scope: 'recent-work', version: Math.max(version, card.version), status: status || 'Completed',
     worker: null, canAssign: false, canDepart: false, canDeliver: false, canReturn: false, canCorrect: false, readyReason: '',
     // Safe compatibility fields for consumers transitioning from an active task.
@@ -192,13 +261,15 @@ export async function getWorkerWorkOrder(orderId, actor, { session = null, versi
   };
 }
 
-export async function packingHandoffSummary(order, session, delivery = null) {
+export async function packingHandoffSummary(order, actor, session, delivery = null) {
   const receipt = await WorkerWork.findOne({ order: order._id, type: 'packed', active: true }).session(session).lean();
   const facts = receipt || await snapshot(order, session);
+  const pickedFrom = await recordedPackingSources(order, actor, session, receipt);
   return { scope: 'packed-handoff', orderId: id(order), orderNumber: facts.orderNumber, createdAt: order.createdAt || null, customerName: facts.customerName, label: facts.label,
     version: order.reservationRevision || 0, status: order.status, packedAt: order.packedAt, delivery,
     deliveryState: order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt ? (order.deliveryMovement.returnedAt ? 'returned' : order.deliveryMovement.method) : null,
     ...readOnlyPackingFields(facts.items),
+    ...(pickedFrom !== undefined ? { pickedFrom } : {}),
     totalItems: facts.items.length, totalUnits: facts.items.reduce((sum, item) => sum + item.qty, 0),
     work: [{ type: 'packed', active: true, completedAt: order.packedAt, ...(receipt?.evidenceMode ? { evidenceMode: receipt.evidenceMode } : {}) }],
   };

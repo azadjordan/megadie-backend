@@ -33,7 +33,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
       totalItems: 1, totalUnits: 10, items: [{ sku: 'RIB-TEST', name: 'Ribbon', qty: 10, unit: '100yd Roll', allocations: [], alternatives: [] }],
       work: [{ type: 'delivered', completedAt: aged ? '2026-11-18T10:00:00Z' : '2026-11-20T10:00:00Z', active: true, expiresAt }],
     };
-    const state = { offline: false, denied: false, todo: 0, waiting: 0, failWork: false, holdWork: null, writes: [], unexpected: [] };
+    const state = { offline: false, denied: false, todo: 0, waiting: 0, failWork: false, holdWork: null, writes: [], unexpected: [], card, packingTask: null, deliveryTask: null };
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
       if (!url.pathname.startsWith('/api/')) return url.origin === origin ? route.continue() : route.abort();
@@ -63,7 +63,9 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
         })) });
       }
       if (path === '/packing/returns/recent') return reply({ data: [], pagination: { page: 1, total: 0, pages: 1 } });
-      if (path === '/packing/recent-work') return reply({ data: [card], counts: { packed: 0, delivered: 1 }, pagination: { page: 1, total: 1, hasNext: false }, checkedAt: new Date(now), refreshAt: midnight, monthly: { month: '2026-11', delivered: 15 } });
+      if (path === '/packing/recent-work') return reply({ data: [state.card], counts: { packed: 0, delivered: 1 }, pagination: { page: 1, total: 1, hasNext: false }, checkedAt: new Date(now), refreshAt: midnight, monthly: { month: '2026-11', delivered: 15 } });
+      if (path === `/packing/orders/${orderId}` && state.packingTask) return reply({ data: state.packingTask });
+      if (path === `/packing/deliveries/${orderId}` && state.deliveryTask) return reply({ data: state.deliveryTask });
       if (readyToPack && path === `/packing/orders/${orderId}`) return reply({ data: { ...card, canPack: true } });
       if (path === `/packing/orders/${orderId}` || path === `/packing/deliveries/${orderId}`) return reply({ data: { ...card, scope: 'recent-work', status: 'Delivered', deliveryState: 'delivered', delivery: null } });
       state.unexpected.push(path); return reply({ message: 'Unexpected API' }, 500);
@@ -72,6 +74,45 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.clock.install({ time: new Date(now) });
     return { page, state };
   }
+
+  for (const width of [320, 1440]) await t.test(`recorded slots remain readable through packing, delivery and history at ${width}px`, async t => {
+    const { page, state } = await fixture(t, width, { daytime: true });
+    const pickedFrom = [{ sku: 'RIB-TEST', slot: 'F3-AE1', qty: 4 }, { sku: 'RIB-TEST', slot: 'F6-AE1', qty: 6 }];
+    const packedAt = '2026-11-20T07:30:00Z';
+    const packed = { ...state.card, pickedFrom, packedAt, deliveredAt: null, status: 'Shipping', work: [{ type: 'packed', active: true, completedAt: packedAt }] };
+    const checkSlots = async () => {
+      const sources = page.getByRole('list', { name: 'Picked from RIB-TEST', exact: true });
+      await sources.getByText('F3-AE1', { exact: true }).waitFor();
+      await sources.getByText('F6-AE1', { exact: true }).waitFor();
+      assert.match(await sources.getByRole('listitem').nth(0).innerText(), /4 × 100yd Roll/);
+      assert.match(await sources.getByRole('listitem').nth(1).innerText(), /6 × 100yd Roll/);
+      assert.equal(await page.getByRole('button', { name: /Correct count|Picked all|Reopen packing|Mark packed/ }).count(), 0);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    };
+    state.packingTask = { ...packed, scope: 'recent-work', delivery: null };
+    await page.goto(`${origin}/packing/orders/${orderId}`);
+    await checkSlots();
+    state.packingTask = { ...packed, scope: 'packed-handoff' };
+    state.deliveryTask = { ...packed, worker: { id: '200000000000000000000001', name: 'Worker', enabled: true }, delivery: { contactName: 'Recipient', address: 'Building 12', phoneNumber: '+971501234567' }, deliveryState: 'ready', canDepart: true, canDeliver: false, canAssign: false, canReturn: false, canCorrect: false };
+    await page.reload();
+    await checkSlots();
+    await page.getByRole('link', { name: 'Continue to delivery', exact: true }).click();
+    await page.getByText(/Order contents & picked slots/).click();
+    await checkSlots();
+    const delivered = { ...packed, scope: 'recent-work', status: 'Delivered', deliveredAt: '2026-11-20T08:00:00Z', deliveryState: 'delivered', delivery: null, work: [{ type: 'delivered', active: true, completedAt: '2026-11-20T08:00:00Z' }, ...packed.work] };
+    state.deliveryTask = delivered;
+    await page.reload();
+    await page.getByText(/View items & picked slots/).click();
+    await checkSlots();
+    state.card = { ...packed, customerName: undefined, reviewStatus: 'awaiting-delivery' };
+    await page.goto(origin + '/packing?tab=recent');
+    await page.getByRole('button', { name: 'Packed orders', exact: true }).click();
+    await page.getByText('Awaiting delivery', { exact: true }).waitFor();
+    await page.getByText(/View items & picked slots/).click();
+    await checkSlots();
+    assert.equal(state.writes.length, 0);
+    assert.deepEqual(state.unexpected, []);
+  });
 
   await t.test('the badge uses the full actionable count and live updates leave visible history open', async t => {
     const { page, state } = await fixture(t, 320, { daytime: true });

@@ -70,7 +70,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     // workers reach this branch; the returned DTO below stays narrowly scoped.
     order.user = await User.findById(id(order.user)).select('name phoneNumber secondaryPhoneNumber deliveryContactName deliveryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes').session(session).lean() || order.user;
   }
-  if (!actor.isAdmin && order.packedAt) return packingHandoffSummary(order, session, deliveryWorkerId(order) === id(actor) ? resolveOrderDelivery(order).details : null);
+  if (!actor.isAdmin && order.packedAt) return packingHandoffSummary(order, actor, session, deliveryWorkerId(order) === id(actor) ? resolveOrderDelivery(order).details : null);
   // Lean reads do not apply schema defaults to orders created before packing.
   const reports = order.packingReports || [];
   const history = order.packingActivity || [];
@@ -251,7 +251,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       activity(order, current, "PACKED");
       order.packingActivity.at(-1).at = order.packedAt;
       const sourceKey = await recordWorkerWork({ order, type: 'packed', worker: order.packingWorker, actor: current,
-        event: order.packingActivity.at(-1), session, evidenceMode: proof?.mode });
+        event: order.packingActivity.at(-1), session, evidenceMode: proof?.mode, pickedRows: rows });
       await saveCompletionEvidence({ order, stage: 'packed', actor: current, sourceKey, completedAt: order.packedAt, expectedRevision, proof, session });
     } else {
       if (!validId(allocationId)) throw new ReservationError("Invalid reservation.", 400);
