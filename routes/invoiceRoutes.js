@@ -16,6 +16,7 @@ import {
 import {
   getInvoices,
   getInvoicesSummary,
+  getOutstandingClients,
   updateInvoice,
   deleteInvoice,
   createInvoiceFromOrder,
@@ -30,6 +31,7 @@ router.get("/my/summary", protect, requireApproved, getMyInvoiceSummary);
 
 /* ----- Admin summary ----- */
 router.get("/summary", protect, admin, getInvoicesSummary);
+router.get("/outstanding-clients", protect, admin, getOutstandingClients);
 router.get("/soa/:userId", protect, admin, getStatementOfAccountPDF);
 router.get(
   "/outstanding-balance/:userId",

@@ -98,7 +98,7 @@ test('admin navigation, filters and pagination', { timeout: 60000 }, async t => 
     await drawer.getByRole('link', { name: 'Invoices', exact: true }).click();
     await page.waitForURL('**/admin/invoices');
     await drawer.waitFor({ state: 'hidden' });
-    await page.locator('main').getByText('Invoices', { exact: true }).waitFor();
+    await page.getByRole('navigation', { name: 'Finance navigation' }).getByRole('link', { name: 'Invoices', exact: true }).waitFor();
     assert.equal(await page.locator('main').evaluate(node => Boolean(node.closest('[inert]'))), false);
     await page.getByRole('navigation', { name: 'Pagination', exact: true }).waitFor();
     await toggle.click();

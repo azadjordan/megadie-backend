@@ -100,6 +100,14 @@ function pick(obj, keys) {
   return out;
 }
 
+function outstandingInvoiceMatch() {
+  return {
+    status: "Issued",
+    paymentStatus: { $ne: "Paid" },
+    balanceDueMinor: { $gt: 0 },
+  };
+}
+
 /**
  * @desc    Admin: invoice balance summary (unpaid + overdue totals)
  * @route   GET /api/invoices/summary
@@ -108,11 +116,7 @@ function pick(obj, keys) {
 export const getInvoicesSummary = asyncHandler(async (req, res) => {
   const now = new Date();
 
-  const baseMatch = {
-    status: "Issued",
-    paymentStatus: { $ne: "Paid" },
-    balanceDueMinor: { $gt: 0 },
-  };
+  const baseMatch = outstandingInvoiceMatch();
 
   const search = req.query.search ? String(req.query.search).trim() : "";
   const user = req.query.user ? String(req.query.user) : null;
@@ -181,6 +185,121 @@ export const getInvoicesSummary = asyncHandler(async (req, res) => {
 });
 
 /**
+ * @desc    Admin: outstanding balances grouped by account
+ * @route   GET /api/invoices/outstanding-clients
+ * @access  Private/Admin
+ */
+export const getOutstandingClients = asyncHandler(async (req, res) => {
+  const now = new Date();
+  const grouped = await Invoice.aggregate([
+    { $match: outstandingInvoiceMatch() },
+    {
+      $set: {
+        overdue: {
+          $and: [
+            { $eq: [{ $type: "$dueDate" }, "date"] },
+            { $lt: ["$dueDate", now] },
+          ],
+        },
+      },
+    },
+    {
+      $group: {
+        _id: "$user",
+        unpaidTotalMinor: { $sum: "$balanceDueMinor" },
+        unpaidCount: { $sum: 1 },
+        overdueTotalMinor: { $sum: { $cond: ["$overdue", "$balanceDueMinor", 0] } },
+        overdueCount: { $sum: { $cond: ["$overdue", 1, 0] } },
+        oldestOverdueDate: { $min: { $cond: ["$overdue", "$dueDate", null] } },
+        currencyFormats: {
+          $addToSet: {
+            currency: { $ifNull: ["$currency", "AED"] },
+            factor: { $ifNull: ["$minorUnitFactor", 100] },
+          },
+        },
+      },
+    },
+    {
+      $lookup: {
+        from: User.collection.name,
+        localField: "_id",
+        foreignField: "_id",
+        pipeline: [
+          {
+            $project: {
+              name: 1,
+              email: 1,
+              phoneNumber: 1,
+              isAdmin: 1,
+              isWorker: 1,
+              approvalStatus: 1,
+            },
+          },
+        ],
+        as: "customer",
+      },
+    },
+    { $set: { customer: { $ifNull: [{ $first: "$customer" }, null] } } },
+    { $sort: { unpaidTotalMinor: -1, _id: 1 } },
+  ]);
+
+  // Finance currently reports AED in fils. Never combine incompatible amounts.
+  const hasIncompatibleCurrency = grouped.some((row) => row.currencyFormats.some(
+    ({ currency, factor }) => currency !== "AED" || factor !== 100
+  ));
+  if (hasIncompatibleCurrency) {
+    res.status(409);
+    throw new Error("Outstanding invoices include amounts incompatible with the AED Finance summary.");
+  }
+
+  const summary = {
+    unpaidTotalMinor: 0,
+    unpaidCount: 0,
+    overdueTotalMinor: 0,
+    overdueCount: 0,
+    clientCount: 0,
+    otherAccountCount: 0,
+  };
+  const rows = grouped.map((row) => {
+    const {
+      _id,
+      customer,
+      unpaidTotalMinor,
+      unpaidCount,
+      overdueTotalMinor,
+      overdueCount,
+      oldestOverdueDate,
+    } = row;
+    summary.unpaidTotalMinor += unpaidTotalMinor;
+    summary.unpaidCount += unpaidCount;
+    summary.overdueTotalMinor += overdueTotalMinor;
+    summary.overdueCount += overdueCount;
+    if (customer && !customer.isAdmin && !customer.isWorker) {
+      summary.clientCount += 1;
+    } else {
+      summary.otherAccountCount += 1;
+    }
+    return {
+      userId: _id,
+      customer,
+      unpaidTotalMinor,
+      unpaidCount,
+      overdueTotalMinor,
+      overdueCount,
+      oldestOverdueDate,
+    };
+  });
+
+  res.json({
+    ...summary,
+    rows,
+    currency: "AED",
+    minorUnitFactor: 100,
+    asOf: now,
+  });
+});
+
+/**
  * @desc    Admin: list invoices (filters + pagination)
  * @route   GET /api/invoices
  * @access  Private/Admin
@@ -189,7 +308,7 @@ export const getInvoicesSummary = asyncHandler(async (req, res) => {
  * - page, limit (max 100)
  * - status=Issued|Cancelled
  * - paymentStatus=Unpaid|PartiallyPaid|Paid
- * - unpaid=true  (Issued + paymentStatus != Paid)
+ * - unpaid=true  (Issued + paymentStatus != Paid + positive balance)
  * - overdue=true (dueDate < now + balanceDueMinor > 0 + status != Cancelled)
  * - user=<userId>  (filter by client)
  * - from=YYYY-MM-DD, to=YYYY-MM-DD (invoiceDate range)
@@ -239,8 +358,7 @@ export const getInvoices = asyncHandler(async (req, res) => {
   if (paymentStatus) filter.paymentStatus = paymentStatus;
 
   if (unpaid) {
-    filter.status = "Issued";
-    filter.paymentStatus = { $ne: "Paid" };
+    Object.assign(filter, outstandingInvoiceMatch());
   }
 
   if (user) {

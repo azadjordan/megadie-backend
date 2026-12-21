@@ -53,6 +53,12 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
       requests: [], errors: [], unexpected: [], searchFailures: 0, allocationFailures: 0,
       quote: { _id: quoteId, quoteNumber: 'REQ-TEST', status: 'Processing', user: alpha, createdAt: '2026-12-01T10:00:00Z', updatedAt: '2026-12-01T10:00:00Z', requestedItems: [{ product: { _id: id(401), name: 'Ribbon roll', sku: 'TEST' }, productName: 'Ribbon roll', qty: 2, unitPrice: 21, availabilityStatus: 'SHORTAGE', availableNow: 1, shortage: 1 }], deliveryCharge: 15, extraFee: 0, totalPrice: 57 },
     };
+    state.financeRows = [
+      { customer: alpha, unpaidTotalMinor: 10000, overdueTotalMinor: 2500, oldestOverdueDate: "2026-11-25T00:00:00Z" },
+      { customer: beta, unpaidTotalMinor: 5000, overdueTotalMinor: 5000, oldestOverdueDate: "2026-12-01T00:00:00Z" },
+      { customer: late, unpaidTotalMinor: 7001, overdueTotalMinor: 0, oldestOverdueDate: null },
+      { customer: staff, unpaidTotalMinor: 100, overdueTotalMinor: 0, oldestOverdueDate: null },
+    ].map(row => ({ ...row, userId: row.customer._id, unpaidCount: 1, overdueCount: row.overdueTotalMinor > 0 ? 1 : 0 }));
     const absolute = Date.now() + 28800000;
     const metadata = () => ({ sessionId: 'client-picker-admin', sessionExpiresAt: Date.now() + 1800000, sessionAbsoluteExpiresAt: absolute, sessionServerTime: Date.now() });
     await context.route('**/*', async route => {
@@ -91,7 +97,8 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
           const customer = users.find(user => user._id === query.user);
           const prefix = query.user === beta._id ? 'BETA' : 'ALPHA';
           if (query.user === beta._id) await state.scopeGate;
-          const invoice = { _id: id(prefix === 'BETA' ? 502 : 501), invoiceNumber: `${prefix}-CLIENT-INVOICE`, user: customer, status: 'Issued', source: 'Manual', paymentStatus: 'Unpaid', amountMinor: 10000, balanceDueMinor: 10000, currency: 'AED', minorUnitFactor: 100 };
+          const outstandingFilter = query.unpaid === 'true';
+          const invoice = { _id: id(prefix === 'BETA' ? 502 : 501), invoiceNumber: `${prefix}-CLIENT-INVOICE`, user: customer, status: 'Issued', source: 'Manual', paymentStatus: outstandingFilter ? 'PartiallyPaid' : 'Unpaid', amountMinor: 10000, balanceDueMinor: outstandingFilter ? 5005 : 10000, currency: 'AED', minorUnitFactor: 100 };
           rows = path === '/invoices' ? [invoice] : [{ _id: id(prefix === 'BETA' ? 602 : 601), user: customer, invoice, amountMinor: 100, paymentMethod: 'Cash', paymentDate: '2026-12-01' }];
         }
         return reply({ data: rows, pagination: pagination(Number(query.page) || 1, Number(query.limit) || 20, state.scopedRecords ? rows.length : 120) });
@@ -101,6 +108,22 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
         return reply({ data: { _id: id(599), user: body.userId }, message: 'Manual invoice created.' }, 201);
       }
       if (path === '/invoices/summary') return reply({ unpaidTotalMinor: query.user === beta._id ? 5000 : 10000, unpaidCount: 1, overdueCount: 0, currency: 'AED', minorUnitFactor: 100 });
+      if (path === '/invoices/outstanding-clients') {
+        if (state.financeFailure) {
+          state.financeFailure = false;
+          return reply({ message: 'Temporary finance failure' }, 503);
+        }
+        const rows = state.financeRows;
+        const summary = rows.reduce((total, row) => ({
+          unpaidTotalMinor: total.unpaidTotalMinor + row.unpaidTotalMinor,
+          overdueTotalMinor: total.overdueTotalMinor + row.overdueTotalMinor,
+          unpaidCount: total.unpaidCount + row.unpaidCount,
+          overdueCount: total.overdueCount + row.overdueCount,
+        }), { unpaidTotalMinor: 0, overdueTotalMinor: 0, unpaidCount: 0, overdueCount: 0 });
+        return reply({ ...summary, rows, clientCount: rows.filter(row => !row.customer.isAdmin).length,
+          otherAccountCount: rows.filter(row => row.customer.isAdmin).length, currency: 'AED', minorUnitFactor: 100,
+          asOf: '2026-12-21T08:00:00Z' });
+      }
       if (path.startsWith('/invoices/soa/') || path.startsWith('/invoices/outstanding-balance/')) return route.fulfill({ status: 200, headers, contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF' });
       if (path.startsWith('/analytics/')) {
         const customer = users.find(user => user._id === query.customerId) || null;
@@ -126,6 +149,12 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
           if (state.allocationFailures > 0) {
             state.allocationFailures--;
             return reply({ message: 'Temporary allocation failure' }, 503);
+          }
+          if (state.applyFinancePayments) {
+            const row = state.financeRows.find(row => row.userId === userId);
+            if (row && Math.round(Number(body.amount) * 100) >= row.unpaidTotalMinor) {
+              state.financeRows = state.financeRows.filter(row => row.userId !== userId);
+            }
           }
           return reply({ message: 'Customer payment recorded.', data: { allocations: [] } }, 201);
         }
@@ -357,20 +386,115 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
     await page.waitForFunction(() => document.querySelector('#request-owner')?.disabled || [...document.querySelectorAll('button')].some(button => button.textContent === 'Change owner' && button.disabled));
   });
 
-  await t.test('finance keeps approved eligibility, selected client reports and all-client scope', async t => {
+  await t.test('client accounts allow historical accounts and keep payment eligibility and statements correct', async t => {
     const { page, state } = await fixture(t);
-    await page.goto(origin + '/admin/finance');
-    const search = await openPicker(page, 'finance-user-select');
-    await search.fill('pending client');
-    await page.getByText('No matching clients.', { exact: true }).waitFor();
-    await search.fill('legacy account');
-    await page.getByRole('option', { name: /Legacy Account/ }).click();
-    assert.equal(state.requests.filter(req => req.path === '/users').at(-1).query.approvalStatus, 'Approved');
+    await page.goto(origin + '/admin/finance/clients');
+    await choose(page, 'finance-user-select', 'pending client', pending);
+    await page.getByText('Customer payments require an approved client account.', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Receive Payment', exact: true }).isDisabled(), true);
+    await choose(page, 'finance-user-select', 'legacy account', legacy);
+    assert.equal(new URL(page.url()).searchParams.get('user'), legacy._id);
+    assert.equal(state.requests.filter(req => req.path === '/users').at(-1).query.approvalStatus, undefined);
     await Promise.all([page.waitForResponse(response => response.url().includes(`/invoices/soa/${legacy._id}`)), page.getByRole('button', { name: 'Generate SOA', exact: true }).click()]);
     await Promise.all([page.waitForResponse(response => response.url().includes(`/invoices/outstanding-balance/${legacy._id}`)), page.getByRole('button', { name: 'Outstanding Balance', exact: true }).click()]);
+    await page.reload();
+    await page.locator('#finance-user-select').getByText(legacy.email, { exact: false }).waitFor();
+    await page.getByText('Unpaid balance', { exact: true }).locator('..').getByText(/0\.00/).waitFor();
+    assert.match(await page.getByText('Unpaid balance', { exact: true }).locator('..').innerText(), /0\.00/);
     await openPicker(page, 'finance-user-select');
-    await page.getByRole('button', { name: 'All clients', exact: true }).click();
+    await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+    assert.equal(new URL(page.url()).searchParams.get('user'), null);
+    await page.getByText('Select a client to review their balances, invoices, payments and statements.', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Generate SOA', exact: true }).isDisabled(), true);
+  });
+
+  await t.test('outstanding balances can be filtered and reviewed without changing the business totals', async t => {
+    const { page, state } = await fixture(t, 1024);
+    await page.goto(origin + '/admin/finance');
+    const list = page.getByRole('list', { name: 'Outstanding accounts' });
+    const rows = list.getByRole('listitem');
+    const alphaRow = list.getByRole('listitem').filter({ hasText: alpha.email });
+    await alphaRow.waitFor();
+    assert.equal(await rows.count(), 4);
+    assert.match(await rows.first().innerText(), /accounts@topstar/);
+    assert.match(await page.getByRole('heading', { name: 'Total outstanding', exact: true }).locator('..').innerText(), /221\.01/);
+    await page.getByLabel('Sort by', { exact: true }).selectOption('overdue');
+    assert.match(await rows.first().innerText(), /purchases@topstar/);
+    await page.getByLabel('Sort by', { exact: true }).selectOption('oldest');
+    assert.match(await rows.first().innerText(), /accounts@topstar/);
+    await page.getByLabel('Balances', { exact: true }).selectOption('overdue');
+    assert.equal(await rows.count(), 2);
+    await page.getByLabel('Search clients', { exact: true }).fill(beta.email);
+    assert.equal(await rows.count(), 1);
+    assert.match(await page.getByRole('heading', { name: 'Total outstanding', exact: true }).locator('..').innerText(), /221\.01/);
+    state.financeFailure = true;
+    await page.getByRole('button', { name: 'Refresh balances', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'Temporary finance failure' }).waitFor();
+    assert.equal(await rows.count(), 1);
+    await page.getByRole('button', { name: 'Refresh balances', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'Temporary finance failure' }).waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+
+    await list.getByRole('link', { name: `Review ${beta.name} ${beta.email}` }).click();
+    await page.waitForURL(/\/admin\/finance\/clients\?user=/);
+    await page.locator('#finance-user-select').getByText(beta.email, { exact: false }).waitFor();
+    assert.equal(await list.count(), 0);
+    const balance = page.getByText('Balance snapshot', { exact: true }).locator('../..');
+    await balance.getByText(beta.email, { exact: false }).waitFor();
+    await Promise.all([page.waitForResponse(response => response.url().includes(`/invoices/outstanding-balance/${beta._id}`)), page.getByRole('button', { name: 'Outstanding Balance', exact: true }).click()]);
+    state.scopedRecords = true;
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/invoices' &&
+        new URL(response.url()).searchParams.get('unpaid') === 'true'),
+      page.getByRole('link', { name: 'View unpaid invoices', exact: true }).click(),
+    ]);
+    await page.waitForURL(/paymentStatus=outstanding/);
+    const filteredRequest = state.requests.find(req => req.path === '/invoices' && req.query.unpaid === 'true');
+    assert.equal(filteredRequest?.query.user, beta._id);
+    assert.equal(filteredRequest?.query.status, 'Issued');
+    await page.locator('table').getByText('50.05', { exact: true }).waitFor();
+    const tabs = page.getByRole('navigation', { name: 'Finance navigation' });
+    assert.equal(await tabs.getByRole('link', { name: 'Invoices', exact: true }).getAttribute('aria-current'), 'page');
+    await tabs.getByRole('link', { name: 'Payments', exact: true }).click();
+    await page.waitForURL(/\/admin\/payments\?user=/);
+    await page.locator('#payments-user').getByText(beta.email, { exact: false }).waitFor();
+    await page.getByText(`Client: ${beta.name} - ${beta.email}`, { exact: true }).waitFor();
+    await tabs.getByRole('link', { name: 'Client Accounts', exact: true }).click();
+    await page.locator('#finance-user-select').getByText(beta.email, { exact: false }).waitFor();
+    await page.reload();
+    await page.locator('#finance-user-select').getByText(beta.email, { exact: false }).waitFor();
+    await tabs.getByRole('link', { name: 'Overview', exact: true }).click();
+    await list.waitFor();
+    assert.equal(new URL(page.url()).searchParams.get('user'), null);
+    assert.match(await page.getByRole('heading', { name: 'Total outstanding', exact: true }).locator('..').innerText(), /221\.01/);
+  });
+
+  await t.test('a payment refreshes the outstanding list and keeps the selected client available on mobile', async t => {
+    const { page, state } = await fixture(t, 390);
+    state.applyFinancePayments = true;
+    await page.goto(origin + '/admin/finance');
+    const list = page.getByRole('list', { name: 'Outstanding accounts' });
+    const alphaRow = list.getByRole('listitem').filter({ hasText: alpha.email });
+    await alphaRow.getByRole('link', { name: `Review ${alpha.name} ${alpha.email}` }).click();
+    await page.waitForURL(/\/admin\/finance\/clients\?user=/);
+    await page.locator('#finance-user-select').getByText(alpha.email, { exact: false }).waitFor();
+    await page.getByRole('button', { name: 'Receive Payment', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Receive customer payment', exact: true });
+    assert.match(await dialog.locator('#receive-payment-customer').innerText(), /accounts@topstar/);
+    await dialog.getByPlaceholder('0.00').fill('100');
+    await dialog.locator('select').nth(0).selectOption('Cash');
+    await dialog.locator('select').nth(1).selectOption('Company Account');
+    await dialog.getByRole('button', { name: 'Review Allocation', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Confirm & Record Payment', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await page.locator('#finance-user-select').getByText(alpha.email, { exact: false }).waitFor();
+    await page.getByText('Unpaid balance', { exact: true }).locator('..').getByText(/0\.00/).waitFor();
+    assert.match(await page.getByText('Unpaid balance', { exact: true }).locator('..').innerText(), /0\.00/);
+    await page.getByRole('navigation', { name: 'Finance navigation' }).getByRole('link', { name: 'Overview', exact: true }).click();
+    await list.waitFor();
+    await alphaRow.waitFor({ state: 'detached' });
+    assert.match(await page.getByRole('heading', { name: 'Total outstanding', exact: true }).locator('..').innerText(), /121\.01/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 
   await t.test('client pickers are usable inside mobile invoice, analytics and request screens', async t => {
@@ -393,7 +517,7 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
     const { page } = await fixture(t);
     await page.goto(origin + '/admin/payments');
     await choose(page, 'payments-user', 'zeta', late);
-    await page.goto(origin + '/admin/finance');
+    await page.goto(origin + '/admin/finance/clients');
     await choose(page, 'finance-user-select', 'accounts@topstar', alpha);
     await page.getByRole('button', { name: 'Receive Payment', exact: true }).click();
     await choose(page, 'receive-payment-customer', 'purchases@topstar', beta);
@@ -407,7 +531,7 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
 
   await t.test('mobile payment allocation follows the new client and retries the same payment safely', async t => {
     const { page, state } = await fixture(t, 390);
-    await page.goto(origin + '/admin/finance');
+    await page.goto(origin + '/admin/finance/clients');
     await choose(page, 'finance-user-select', 'accounts@topstar', alpha);
     await page.getByRole('button', { name: 'Receive Payment', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Receive customer payment', exact: true });

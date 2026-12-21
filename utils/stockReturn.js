@@ -15,6 +15,7 @@ import { packingSummary } from './packingState.js';
 import { voidWorkerWork } from './workerWork.js';
 import { confirmReturnSlot, holdReturnSpace, postStockReturn, releaseReturnSpace } from './stockReturnInventory.js';
 import { returnLineRemaining, returnSummary } from './stockReturnState.js';
+import { workWindow, workerWorkExpiresAt } from './workerWorkWindow.js';
 
 const reject = (message, status = 409) => { throw new ReservationError(message, status); };
 const issueKinds = new Set(['full', 'missing', 'damaged']);
@@ -73,8 +74,15 @@ function record(task, actor, action, values = {}) {
   task.activity.push({ action, actor: actor._id, name: actor.name, at: new Date(), ...values });
 }
 
-function readAccess(task, actor) {
+function readAccess(task, actor, now = new Date()) {
   if (!task || (!actor.isAdmin && (!actor.isWorker || id(task.assignee) !== id(actor)))) reject('This return is unavailable to your account.', 404);
+  if (!actor.isAdmin && task.state !== 'active') {
+    const window = workWindow('last3', now);
+    const completedAt = +new Date(task.completedAt);
+    if (task.state !== 'completed' || !task.completedAt || !(completedAt >= +window.start && completedAt < +window.end)) {
+      reject('This return is unavailable to your account.', 404);
+    }
+  }
 }
 
 async function allocatedRows(orderId, session) {
@@ -200,6 +208,15 @@ export async function startStockReturn(orderId, actor, body) {
 
 function taskView(task, actor, extra = {}) {
   const complete = task.state === 'completed';
+  if (complete && !actor.isAdmin) {
+    return {
+      state: 'completed',
+      completedAt: task.completedAt,
+      expiresAt: workerWorkExpiresAt(task.completedAt),
+      // Empty compatibility fields for older worker pages during rollout.
+      lines: [], releaseUnits: [], summary: { checked: 0, total: 0, issues: 0 }, canWork: false,
+    };
+  }
   const releaseUnits = new Map();
   for (const row of task.reservations) releaseUnits.set(row.unit, (releaseUnits.get(row.unit) || 0) + row.quantity);
   return {
@@ -229,7 +246,18 @@ export async function readStockReturn(taskId, actor) {
   return taskView(task, actor, extra);
 }
 
-export async function listRecentReturns(actor, page = 1, all = false) {
+export async function listRecentReturns(actor, page = 1, all = false, now = new Date()) {
+  if (!actor.isAdmin) {
+    const window = workWindow('last3', now);
+    const completedCount = await StockReturn.countDocuments({
+      assignee: actor._id, state: 'completed', completedAt: { $gte: window.start, $lt: window.end },
+    });
+    return {
+      completedCount, refreshAt: workerWorkExpiresAt(window.start),
+      // Keep the existing list shape empty for older worker clients.
+      data: [], pagination: { page: 1, pages: 1, total: 0 },
+    };
+  }
   const filter = { state: 'completed', ...(all && actor.isAdmin ? {} : { assignee: actor._id }) };
   const total = await StockReturn.countDocuments(filter);
   const limit = 12, pages = Math.max(1, Math.ceil(total / limit));

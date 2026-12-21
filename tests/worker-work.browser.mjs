@@ -62,7 +62,10 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
           return [group, { data, pagination: { total, page, hasNext: page * 12 < total } }];
         })) });
       }
-      if (path === '/packing/returns/recent') return reply({ data: [], pagination: { page: 1, total: 0, pages: 1 } });
+      if (path === '/packing/returns/recent') return reply({ completedCount: 2, refreshAt: midnight, data: [], pagination: { page: 1, total: 0, pages: 1 } });
+      if (path === '/packing/returns/' + orderId) return reply({ data: {
+        state: 'completed', completedAt: aged ? '2026-11-18T10:00:00Z' : '2026-11-20T10:00:00Z', expiresAt,
+      } });
       if (path === '/packing/recent-work') return reply({ data: [state.card], counts: { packed: 0, delivered: 1 }, pagination: { page: 1, total: 1, hasNext: false }, checkedAt: new Date(now), refreshAt: midnight, monthly: { month: '2026-11', delivered: 15 } });
       if (path === `/packing/orders/${orderId}` && state.packingTask) return reply({ data: state.packingTask });
       if (path === `/packing/deliveries/${orderId}` && state.deliveryTask) return reply({ data: state.deliveryTask });
@@ -231,15 +234,30 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     const { page, state } = await fixture(t);
     await page.goto(origin + '/packing?tab=recent');
     await page.getByRole('heading', { name: 'Grand Printing', exact: true }).waitFor();
+    const returnCount = page.locator('[aria-label="Recent completed return count"]');
+    await returnCount.getByText('2', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('region', { name: 'Completed returns' }).getByRole('link').count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), '320px navigation must not overflow');
     await page.getByText('View items · 1 item · 10 units', { exact: true }).click();
     await page.getByText('10 × 100yd Roll', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: /Mark packed|Mark delivered|Assign delivery|Record payment/ }).count(), 0);
     state.offline = true; await page.clock.fastForward(11000);
     await page.getByText('A new day has started. Refresh to see the latest activity.', { exact: true }).waitFor();
+    await returnCount.getByText('—', { exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Grand Printing', exact: true }).count(), 0);
     assert.equal(await page.locator('article').count(), 0);
     assert.deepEqual(state.unexpected, []); assert.deepEqual(state.writes, []);
+  });
+  await t.test('a completed return confirmation expires while offline without exposing task details', async t => {
+    const { page, state } = await fixture(t, 390, { aged: true });
+    await page.goto(origin + '/packing/returns/' + orderId);
+    await page.getByRole('heading', { name: 'Return completed', exact: true }).waitFor();
+    assert.equal(await page.getByRole('searchbox', { name: 'Find a SKU or slot' }).count(), 0);
+    state.offline = true;
+    await page.clock.fastForward(11000);
+    await page.getByText('This return is no longer available to your account.', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Return completed', exact: true }).count(), 0);
+    assert.deepEqual(state.unexpected, []);
   });
   for (const path of [`/packing/orders/${orderId}`, `/packing/deliveries/${orderId}`]) await t.test('saved link expires without retaining the old card: ' + path, async t => {
     const { page, state } = await fixture(t, 390, { aged: true }); await page.goto(origin + path);
@@ -267,6 +285,27 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.getByRole('button', { name: 'Day before yesterday', exact: true }).click();
     await total.getByText('15', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: /Last 7 days|This month/ }).count(), 0);
+  });
+  await t.test('recent order filters visibly highlight exactly the selected period', async t => {
+    const { page } = await fixture(t, 390, { daytime: true });
+    await page.goto(origin + '/packing?tab=recent');
+    const history = page.getByRole('region', { name: 'Packing and deliveries', exact: true });
+    const labels = ['Today', 'Yesterday', 'Day before yesterday', 'Packed orders'];
+    for (const label of labels) {
+      const button = history.getByRole('button', { name: label, exact: true });
+      if (label === 'Today') await button.waitFor();
+      else await button.click();
+      await page.waitForFunction((selected) => {
+        const buttons = [...document.querySelectorAll('section[aria-label="Packing and deliveries"] button[aria-pressed]')];
+        const active = buttons.find(button => button.textContent === selected);
+        const inactive = buttons.filter(button => button !== active);
+        return active?.getAttribute('aria-pressed') === 'true' &&
+          inactive.length === 3 &&
+          inactive.every(button => button.getAttribute('aria-pressed') === 'false' &&
+            getComputedStyle(button).backgroundColor !== getComputedStyle(active).backgroundColor);
+      }, label);
+      assert.equal(await history.getByRole('button', { pressed: true }).count(), 1);
+    }
   });
   await t.test('permission errors remove a previously displayed history card', async t => {
     const { page, state } = await fixture(t); await page.goto(origin + '/packing?tab=recent');

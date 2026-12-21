@@ -22,6 +22,7 @@ import siteSettingsRoutes from '../routes/siteSettingsRoutes.js';
 import { errorHandler } from '../middleware/errorMiddleware.js';
 import { dispatchStockReturnNotifications } from '../utils/stockReturnNotifications.js';
 import { testSessionCookies } from './helpers/sessionCookie.mjs';
+import { workWindow, workerWorkExpiresAt } from '../utils/workerWorkWindow.js';
 
 const uri = process.env.STOCK_RETURN_TEST_URI;
 const frontend = process.env.STOCK_RETURN_TEST_ORIGIN;
@@ -67,12 +68,12 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
   const base = 'http://127.0.0.1:' + server.address().port + '/api';
   let nextSlot = 0;
 
-  async function request(path, { body, actor = admin, method = body ? 'POST' : 'GET', status = 200 } = {}) {
+  async function request(path, { body, actor = admin, method = body ? 'POST' : 'GET', status = 200, raw = false } = {}) {
     const result = await fetch(base + path, { method, body: body && JSON.stringify(body),
       headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: await cookie(actor) } });
     const data = await result.json();
     assert.equal(result.status, status, JSON.stringify(data));
-    return data.data ?? data;
+    return raw ? data : data.data ?? data;
   }
 
   const slot = capacity => {
@@ -116,6 +117,8 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
       return result;
     };
     await request(path, { actor: packer, status: 404 });
+    await StockReturn.collection.updateOne({ _id: new mongoose.Types.ObjectId(task.id) }, { $set: { createdAt: new Date(Date.now() - 10 * 86400000) } });
+    assert.equal((await request(path, { actor: worker })).state, 'active');
     await request('/orders/' + id(f.order), { actor: worker, status: 403 });
     assert.equal((await request('/orders?work=returns'))[0]._id, id(f.order));
     assert.ok(!(await request('/orders?work=preparation')).some(order => order._id === id(f.order)));
@@ -154,6 +157,13 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     const [completed, retry] = await Promise.all([finish(), finish()]);
     assert.equal(completed.state, 'completed');
     assert.equal(retry.completedAt, completed.completedAt);
+    assert.deepEqual(retry, completed);
+    assert.equal(completed.expiresAt, workerWorkExpiresAt(completed.completedAt).toISOString());
+    assert.deepEqual(completed.lines, []);
+    assert.deepEqual(completed.releaseUnits, []);
+    for (const key of ['orderId', 'orderNumber', 'carton', 'assignedTo', 'authorizedBy', 'activity', 'completedBy']) {
+      assert.equal(Object.hasOwn(completed, key), false, key);
+    }
     assert.equal(await OrderAllocation.countDocuments({ order: f.order._id }), 0);
     assert.equal(await OrderAllocation.countDocuments({ order: otherOrder._id, qty: 3 }), 1);
     for (const [source, qty] of [[f.first, 15], [f.second, 8], [f.alternate, 3]]) {
@@ -168,8 +178,22 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     const preview = await request('/orders/' + id(f.order) + '/delete-preview');
     assert.equal(preview.stock.requiresPhysicalReturn, false);
     await request('/orders/' + id(f.order), { method: 'DELETE', body: { expectedRevision: preview.order.version } });
-    assert.equal((await request(path, { actor: worker })).lines[0].alternates[0].label, f.alternate.label);
-    assert.equal((await request('/packing/returns/recent', { actor: worker }))[0].id, task.id);
+    assert.deepEqual(await request(path, { actor: worker }), completed);
+    assert.equal((await request(path)).lines[0].alternates[0].label, f.alternate.label);
+    await request(path, { actor: packer, status: 404 });
+    const recent = await request('/packing/returns/recent?all=1&page=99', { actor: worker, raw: true });
+    assert.equal(recent.completedCount, 1);
+    assert.deepEqual(recent.data, []);
+    assert.equal(recent.refreshAt, workerWorkExpiresAt(workWindow('last3').start).toISOString());
+    const cutoff = workWindow('last3').start;
+    await StockReturn.collection.updateOne({ _id: new mongoose.Types.ObjectId(task.id) }, { $set: { completedAt: cutoff } });
+    assert.equal((await request(path, { actor: worker })).state, 'completed');
+    await StockReturn.collection.updateOne({ _id: new mongoose.Types.ObjectId(task.id) }, { $set: { completedAt: new Date(+cutoff - 1) } });
+    await request(path, { actor: worker, status: 404 });
+    await request(path, { actor: worker, status: 404, body: { version: task.version, action: 'finish', confirmedRelease: true } });
+    assert.equal((await request('/packing/returns/recent', { actor: worker, raw: true })).completedCount, 0);
+    assert.equal((await request(path)).lines[0].alternates[0].label, f.alternate.label);
+    assert.equal((await request('/packing/returns/recent?all=1'))[0].id, task.id);
   });
 
   await t.test('discrepancy intake, reassignment, and manually verified picks', async () => {
@@ -301,8 +325,22 @@ test('authorized stock returns preserve quantities, custody, and history', { ski
     await employee.getByRole('button', { name: 'Finish return', exact: true }).click();
     await employee.getByRole('button', { name: 'Finish & release', exact: true }).click();
     await employee.getByRole('heading', { name: 'Return completed', exact: true }).waitFor();
+    assert.equal(await employee.getByRole('region', { name: f.first.label, exact: true }).count(), 0);
+    assert.equal(await employee.getByRole('searchbox', { name: 'Find a SKU or slot' }).count(), 0);
+    const returnUrl = employee.url();
     await employee.getByRole('link', { name: 'Back to recent orders' }).click();
-    await employee.getByRole('region', { name: 'Completed returns' }).getByRole('link', { name: new RegExp(f.order.orderNumber.split('-').at(-1)) }).waitFor();
+    const history = employee.getByRole('region', { name: 'Completed returns' });
+    await history.locator('[aria-label="Recent completed return count"]').waitFor();
+    await employee.waitForFunction(() => /^\d+$/.test(document.querySelector('[aria-label="Recent completed return count"]')?.textContent || ''));
+    assert.equal(await history.getByRole('link').count(), 0);
+    await employee.goto(returnUrl);
+    await employee.getByRole('heading', { name: 'Return completed', exact: true }).waitFor();
+    assert.equal(await employee.getByText(f.order.orderNumber, { exact: false }).count(), 0);
+    const taskId = returnUrl.split('/').at(-1);
+    await StockReturn.collection.updateOne({ _id: new mongoose.Types.ObjectId(taskId) },
+      { $set: { completedAt: new Date(+workWindow('last3').start - 1) } });
+    await employee.reload();
+    await employee.getByText('This return is no longer available to your account.', { exact: true }).waitFor();
     assert.equal(await OrderAllocation.countDocuments({ order: f.order._id }), 0);
   });
 });
