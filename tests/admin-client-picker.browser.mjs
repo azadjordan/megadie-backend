@@ -282,6 +282,47 @@ test('shared admin client search and accounting workflows', { timeout: 120000 },
     assert.equal(query.get('compare'), 'none');
   });
 
+  for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 }, { width: 320, height: 640 }]) {
+    await t.test(`quote owner search results and pagination stay visible at ${viewport.width}px`, async t => {
+      const { page, state } = await fixture(t, viewport.width);
+      await page.setViewportSize(viewport);
+      await page.goto(`${origin}/admin/requests/${quoteId}`);
+      await page.getByRole('button', { name: 'Change owner', exact: true }).click();
+      const search = await openPicker(page, 'request-owner');
+      const menu = page.locator('#request-owner-popup');
+      await menu.getByRole('option', { name: /Bulk Company 001/ }).waitFor();
+      assert.equal(await menu.getByRole('option').count(), 25);
+
+      await page.waitForFunction(() => {
+        const popup = document.querySelector('#request-owner-popup');
+        const card = popup.closest('section');
+        const next = [...popup.querySelectorAll('button')].find(button => button.textContent === 'Next');
+        const first = popup.querySelector('[role=option]');
+        const bounds = popup.getBoundingClientRect();
+        const footer = [...document.querySelectorAll('nav.fixed')].find(nav => nav.getClientRects().length);
+        const bottom = footer ? footer.getBoundingClientRect().top : innerHeight;
+        const reachable = element => {
+          const rect = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        };
+        return bounds.bottom <= card.getBoundingClientRect().bottom + 1
+          && bounds.bottom <= bottom + 1 && bounds.top >= 0
+          && reachable(first) && reachable(next);
+      });
+
+      await menu.getByRole('button', { name: 'Next', exact: true }).click();
+      await menu.getByText('Page 2 of 6', { exact: true }).waitFor();
+      await menu.getByRole('option', { name: /Bulk Company 026/ }).waitFor();
+      await search.fill('purchases@topstar');
+      await menu.getByRole('option', { name: `${beta.name} ${beta.email}`, exact: true }).click();
+      await menu.waitFor({ state: 'hidden' });
+      await page.locator('#request-owner').getByText(beta.email, { exact: false }).waitFor();
+      assert.equal(await page.getByRole('button', { name: 'Update Owner', exact: true }).isEnabled(), true);
+      assert.equal(state.requests.some(req => req.path.endsWith('/owner') && req.method === 'PUT'), false);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    });
+  }
+
   await t.test('request owner draft is separate from saved invoice owner and requires confirmation', async t => {
     const { page, state } = await fixture(t);
     await page.goto(`${origin}/admin/requests/${quoteId}`);
