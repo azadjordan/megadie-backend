@@ -6,7 +6,7 @@ import OrderAllocation from "../models/orderAllocationModel.js";
 import { SLOT_UNITS } from "../constants.js";
 import { computeFillPercent } from "../utils/slotOccupancy.js";
 import { transaction, ReservationError } from '../utils/orderReservations.js';
-import { lockSlotWrites } from '../utils/slotWriteGuard.js';
+import { slotHeld, lockSlotWrites } from '../utils/slotWriteGuard.js';
 
 /* =========================
    GET /api/slots
@@ -123,7 +123,7 @@ export const rebuildSlotOccupancy = asyncHandler(async (req, res) => {
   const filter = {};
   if (store) filter.store = store;
 
-  const slots = await Slot.find(filter).select("_id cbm occupiedCbm makeSpaceJob +inventoryRevision").lean();
+  const slots = await Slot.find(filter).select("_id cbm occupiedCbm makeSpaceJob slotInspection +inventoryRevision").lean();
   if (!slots.length) {
     res.status(200).json({
       success: true,
@@ -142,12 +142,12 @@ export const rebuildSlotOccupancy = asyncHandler(async (req, res) => {
     occRows.map((row) => [String(row._id), row.occupiedCbm || 0])
   );
 
-  const updates = slots.filter(slot => !slot.makeSpaceJob).map((slot) => {
+  const updates = slots.filter(slot => !slotHeld(slot)).map((slot) => {
     const occupied = occBySlot.get(String(slot._id)) || 0;
     const fillPercent = computeFillPercent(slot.cbm, occupied);
     return {
       updateOne: {
-        filter: { _id: slot._id, makeSpaceJob: null, inventoryRevision: slot.inventoryRevision ?? null },
+        filter: { _id: slot._id, makeSpaceJob: null, slotInspection: null, inventoryRevision: slot.inventoryRevision ?? null },
         update: { $set: { occupiedCbm: occupied, fillPercent }, $inc: { inventoryRevision: 1 } },
       },
     };

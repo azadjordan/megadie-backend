@@ -1,3 +1,4 @@
+import { slotHeld } from './slotWriteGuard.js';
 export const reservationId = (value) => String(value?._id || value?.id || value || "");
 export const isReserved = (row) => !row.status || row.status === "Reserved";
 const validQty = (qty) => Number.isSafeInteger(qty) && qty > 0;
@@ -39,7 +40,7 @@ export function buildOrderReservationPlan(order, allocations, stock, otherReserv
     const candidates = stock.filter((row) => reservationId(row.product) === product.productId)
       .sort((a, b) => a.qty - b.qty || new Date(b.createdAt || 0) - new Date(a.createdAt || 0) || reservationId(a).localeCompare(reservationId(b)));
     const usable = candidates.filter((row) => row.slot?.label && row.slot.store === "AE1" && row.slot.isActive !== false &&
-      !row.slot.makeSpaceJob && validQty(row.qty) && !occupied.has(reservationId(row.slot)));
+      !slotHeld(row.slot) && validQty(row.qty) && !occupied.has(reservationId(row.slot)));
     const available = (row) => Math.max(0, row.qty - (others.get(key(row)) || 0));
     const availableQty = usable.reduce((sum, row) => sum + available(row), 0);
     const base = { ...product, reservedQty, neededQty, availableQty, shortageQty: Math.max(0, neededQty - availableQty) };
@@ -54,7 +55,7 @@ export function buildOrderReservationPlan(order, allocations, stock, otherReserv
     if (neededQty > availableQty) {
       if (!candidates.length) messages.push("No stock slots found. Check the stock location and slot assignment.");
       else if (candidates.some((row) => !row.slot?.label || row.slot?.store !== "AE1")) messages.push("Not enough stock in valid AE1 slots. Review the stock locations.");
-      else if (candidates.some(row => row.slot?.makeSpaceJob)) messages.push("Some stock is temporarily held for a warehouse move. Use another slot or retry when the move is saved.");
+      else if (candidates.some(row => slotHeld(row.slot))) messages.push("Some stock is temporarily held for an inventory check or warehouse move. Use another slot or retry when the task is saved.");
       else if (occupied.size) messages.push("Not enough stock in recommended unreserved slots. Review existing slot reservations or add stock.");
       else messages.push("Insufficient available stock. Replenish stock or review other orders' reservations.");
     }

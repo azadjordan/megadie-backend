@@ -33,7 +33,7 @@ export async function movementReadyReason(order, rows, session = null, snapshot 
   }
   if (!ordered.size || ordered.size !== reserved.size || [...ordered].some(([p, q]) => reserved.get(p) !== q)) return 'Reserve all items before updating delivery.';
   const products = [...ordered.keys()];
-  const stocks = snapshot?.stock || await SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive makeSpaceJob').session(session).lean();
+  const stocks = snapshot?.stock || await SlotItem.find({ product: { $in: products } }).populate('slot', 'label store isActive makeSpaceJob slotInspection').session(session).lean();
   const others = snapshot?.others || await OrderAllocation.find({ product: { $in: products }, order: { $ne: order._id }, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }).session(session).lean();
   const plan = buildOrderReservationPlan(order, rows, stocks, others);
   if (plan.issues.length) return plan.issues.map(i => i.message).join(' ');

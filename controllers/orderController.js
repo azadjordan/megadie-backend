@@ -19,7 +19,7 @@ import { getAvailabilityTotalsByProduct } from "../utils/quoteAvailability.js";
 import { deliveryRevisionFilter, getCustomerDeliveryDefaults, getCustomerLocation, resolveOrderDelivery } from "../utils/orderDelivery.js";
 import { readCourierPickup, syncCourierPickupAlert } from '../utils/courierPickup.js';
 import { lockStock } from "../utils/orderReservations.js";
-import { lockSlotWrites } from '../utils/slotWriteGuard.js';
+import { slotHeld, lockSlotWrites } from '../utils/slotWriteGuard.js';
 import { packingStockCheckCounts, stockChecksNeededFilter } from '../utils/packingStockReports.js';
 import { ADMIN_LIST_WORK, adminOrderListPipeline, adminListWorkExpression, strictPaymentDueInvoiceFilter } from '../utils/adminOrderList.js';
 
@@ -294,7 +294,7 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
   const allocationsQuery = OrderAllocation.find({ order: order._id })
     .select("_id product slot qty status pickedQty")
     .populate("product", "name sku cbm packingUnit")
-    .populate("slot", "label store unit position makeSpaceJob")
+    .populate("slot", "label store unit position makeSpaceJob slotInspection")
     .lean();
   if (session) allocationsQuery.session(session);
   const allocations = await allocationsQuery;
@@ -362,7 +362,7 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
   }
 
   const blockers = [];
-  if (deductedRows.some(row => row.slot?.makeSpaceJob)) blockers.push("An original shelf is being reorganized. Review the move before returning or restoring stock.");
+  if (deductedRows.some(row => slotHeld(row.slot))) blockers.push("An original shelf is being checked or reorganized. Finish the inventory task before returning or restoring stock.");
   const returnLock = stockReturnLockReason(order, { closing: true });
   if (returnLock) blockers.push(returnLock);
   else if (deliveryIsOut(order)) blockers.push("Goods are out for delivery. Record their physical return before deleting this order.");

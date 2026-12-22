@@ -121,7 +121,7 @@ export async function reserveAllOrderItems({ orderId, actor }) {
     const order = await lockOrder(orderId, session);
     const productIds = [...new Set(order.orderItems.map((item) => id(item.product)))];
     await lockStock({ product: { $in: productIds } }, session);
-    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store isActive makeSpaceJob").session(session).lean();
+    const stock = await SlotItem.find({ product: { $in: productIds } }).populate("slot", "label store isActive makeSpaceJob slotInspection").session(session).lean();
     const own = await OrderAllocation.find({ order: orderId }).session(session).lean();
     const others = await OrderAllocation.find({ product: { $in: productIds }, order: { $ne: orderId }, $or: [{ status: "Reserved" }, { status: { $exists: false } }] }).select("product slot qty status").session(session).lean();
     const plan = buildOrderReservationPlan(order, own, stock, others);

@@ -18,11 +18,7 @@ export function tokenFor(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-export async function readMoveShelves(session = null) {
-  const slots = await Slot.find(shelfFilter).sort({ unit: 1, position: 1 }).session(session).lean();
-  const ids = slots.map(slot => slot._id);
-  const rows = await SlotItem.find({ slot: { $in: ids } }).populate('product', 'name sku size packingUnit cbm productType')
-    .sort({ product: 1 }).session(session).lean();
+export async function readBlockedShelfIds(ids, session = null) {
   const reserved = await OrderAllocation.distinct('slot', { slot: { $in: ids }, ...stockBlocked }).session(session);
   const activeReturns = await StockReturn.find({ state: 'active' })
     .select('reservations.slot lines.slot lines.alternates.slot lines.issue.slot').session(session).lean();
@@ -35,6 +31,15 @@ export async function readMoveShelves(session = null) {
       for (const alternate of line.alternates || []) blocked.add(id(alternate.slot));
     }
   }
+  return blocked;
+}
+
+export async function readMoveShelves(session = null) {
+  const slots = await Slot.find(shelfFilter).sort({ unit: 1, position: 1 }).session(session).lean();
+  const ids = slots.map(slot => slot._id);
+  const rows = await SlotItem.find({ slot: { $in: ids } }).populate('product', 'name sku size packingUnit cbm productType')
+    .sort({ product: 1 }).session(session).lean();
+  const blocked = await readBlockedShelfIds(ids, session);
   const bySlot = new Map();
   for (const row of rows) {
     const key = id(row.slot);
@@ -64,7 +69,7 @@ const volume = items => items.reduce((sum, item) => sum + item.quantity * item.u
 const location = slot => ({ id: id(slot), label: slot.label });
 const hasSku = (slot, item) => slot.items.some(other => other.productId === item.productId);
 const free = slot => slot.cbm * fillCeiling - slot.occupied;
-export const availableShelf = (slot, jobId) => !slot.invalid && !slot.blocked && (!slot.makeSpaceJob || id(slot.makeSpaceJob) === jobId);
+export const availableShelf = (slot, jobId) => !slot.invalid && !slot.blocked && !slot.slotInspection && (!slot.makeSpaceJob || id(slot.makeSpaceJob) === jobId);
 
 function destinationDelta(slot, allocation) {
   const quantities = new Map(slot.items.map(item => [item.productId, item.quantity]));

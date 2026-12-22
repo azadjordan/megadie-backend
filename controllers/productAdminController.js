@@ -242,8 +242,8 @@ export const updateProduct = asyncHandler(async (req, res) => {
     const affectsShelfStock = ['cbm', 'packingUnit', 'productType', 'category', 'size', 'color', 'variant', 'grade', 'finish', 'catalogCode'].some(key => Object.hasOwn(changes, key));
     if (affectsShelfStock) {
       const slots = await SlotItem.distinct('slot', { product: product._id, qty: { $gt: 0 } }).session(session);
-      if (await Slot.exists({ _id: { $in: slots }, makeSpaceJob: { $ne: null } }).session(session)) {
-        throw new ReservationError('This product is in an active warehouse move. Finish the move before changing its measurements or SKU details.');
+      if (await Slot.exists({ _id: { $in: slots }, $or: [{ makeSpaceJob: { $ne: null } }, { slotInspection: { $ne: null } }] }).session(session)) {
+        throw new ReservationError('This product is in an active inventory check or move. Finish the task before changing its measurements or SKU details.');
       }
     }
     const updated = await product.save({ session });
@@ -269,31 +269,21 @@ export const updateProduct = asyncHandler(async (req, res) => {
    Delete product
    ========================= */
 export const deleteProduct = asyncHandler(async (req, res) => {
-  const product = await Product.findById(req.params.id);
-  if (!product) {
-    res.status(404);
-    throw new Error("Product not found.");
-  }
-
-  const [slotCount, allocationCount] = await Promise.all([
-    SlotItem.countDocuments({ product: product._id }),
-    OrderAllocation.countDocuments({ product: product._id }),
-  ]);
-
-  if (slotCount > 0 || allocationCount > 0) {
-    res.status(409);
-    throw new Error(
-      `Cannot delete product while it is linked to slots (${slotCount}) or allocations (${allocationCount}).`
-    );
-  }
-
-  const snapshot = {
-    productId: product._id,
-    name: product.name,
-    sku: product.sku,
-  };
-
-  await product.deleteOne();
+  const snapshot = await transaction(async session => {
+    // Inspection corrections and catalog deletion must serialize on the same
+    // product, including an item with no recorded stock before the inspection.
+    const product = await Product.findOneAndUpdate({ _id: req.params.id },
+      { $inc: { inventoryRevision: 1 } }, { new: true, session, timestamps: false });
+    if (!product) throw new ReservationError("Product not found.", 404);
+    const slotCount = await SlotItem.countDocuments({ product: product._id }).session(session);
+    const allocationCount = await OrderAllocation.countDocuments({ product: product._id }).session(session);
+    if (slotCount > 0 || allocationCount > 0) {
+      throw new ReservationError(`Cannot delete product while it is linked to slots (${slotCount}) or allocations (${allocationCount}).`);
+    }
+    const result = { productId: product._id, name: product.name, sku: product.sku };
+    await product.deleteOne({ session });
+    return result;
+  });
 
   res.status(200).json({
     success: true,

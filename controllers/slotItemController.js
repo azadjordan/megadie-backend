@@ -5,7 +5,7 @@ import Slot from "../models/slotModel.js";
 import OrderAllocation from "../models/orderAllocationModel.js";
 import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { logInventoryMovement, getUnitCbm } from "../utils/inventoryMovement.js";
-import { lockSlotWrites } from '../utils/slotWriteGuard.js';
+import { slotHeld, lockSlotWrites } from '../utils/slotWriteGuard.js';
 import { transferSlotStock } from '../utils/transferSlotStock.js';
 
 const hasReservedAllocations = async (slotId, productIds, session = null) => {
@@ -113,7 +113,7 @@ export const getSlotItemsByProduct = asyncHandler(async (req, res) => {
   }
 
   let items = await SlotItem.find({ product: productId })
-    .populate("slot", "label store unit position makeSpaceJob")
+    .populate("slot", "label store unit position makeSpaceJob slotInspection")
     .sort({ qty: 1, createdAt: -1, _id: 1 })
     .lean();
 
@@ -148,7 +148,7 @@ export const getSlotItemsByProduct = asyncHandler(async (req, res) => {
       const slotKey = String(item.slot?._id || item.slot);
       const reservedQty = reservedBySlot.get(slotKey) || 0;
       const onHand = Number(item.qty) || 0;
-      const availableQty = item.slot?.makeSpaceJob ? 0 : Math.max(0, onHand - reservedQty);
+      const availableQty = slotHeld(item.slot) ? 0 : Math.max(0, onHand - reservedQty);
       return { ...item, reservedQty, availableQty, pendingPickedQty: pending.get(slotKey) || 0 };
     });
   }

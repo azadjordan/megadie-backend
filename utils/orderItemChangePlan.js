@@ -1,3 +1,4 @@
+import { slotHeld } from './slotWriteGuard.js';
 import { reservationId as id, isReserved } from "./orderReservationPlan.js";
 
 const sumByProduct = items => {
@@ -61,7 +62,7 @@ export function buildOrderItemChangePlan({ order, items, allocations, stock, oth
     }
     let needed = Math.max(0, newQty - rows.reduce((sum, row) => sum + row.qty, 0));
     if (!needed) continue;
-    const candidates = stock.filter(s => id(s.product) === productId && s.slot?.label && s.slot.store === "AE1" && s.slot.isActive !== false && !s.slot.makeSpaceJob && Number.isSafeInteger(s.qty) && s.qty > 0)
+    const candidates = stock.filter(s => id(s.product) === productId && s.slot?.label && s.slot.store === "AE1" && s.slot.isActive !== false && !slotHeld(s.slot) && Number.isSafeInteger(s.qty) && s.qty > 0)
       .sort((a,b) => a.qty - b.qty || new Date(b.createdAt || 0) - new Date(a.createdAt || 0) || stable(a,b));
     const requested = needed;
     for (const source of candidates) {

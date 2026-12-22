@@ -5,6 +5,7 @@ import Product from '../models/productModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
 import User from '../models/userModel.js';
 import { MakeSpaceJob, MakeSpaceCheck } from '../models/makeSpaceJobModel.js';
+import SlotInspection from '../models/slotInspectionModel.js';
 import { transaction } from './orderReservations.js';
 import { lockSlotWrites, ReservationError } from './slotWriteGuard.js';
 import { availableShelf, fillCeiling, findMoveRoutes, planMoveSuggestions, readMoveShelves, shelfFilter, tokenFor, validateReviewedMove, warehouse } from './makeSpacePlanner.js';
@@ -123,6 +124,7 @@ function sourceReason(slot) {
   if (!slot || !slot.items.length) return 'This shelf has no stock to move.';
   if (slot.blocked) return 'Stock or space in this slot is held for an order or return.';
   if (slot.makeSpaceJob) return 'This shelf is already part of another move.';
+  if (slot.slotInspection) return 'This shelf is being checked.';
   if (slot.invalid) return 'An admin needs to check the recorded stock or volume for this shelf.';
   return 'No occupied destination can fit all the remaining stock.';
 }
@@ -151,6 +153,9 @@ export async function startMove(actor, body) {
       return view(existing);
     }
     if (!makeSpaceEnabled()) fail('New Make space moves are currently paused.', 403);
+    if (await SlotInspection.exists({ warehouse, worker: current._id, state: 'checking' }).session(session)) {
+      fail('Finish or pause your current slot inspection before starting a move.');
+    }
     if (await MakeSpaceJob.exists({ warehouse, worker: current._id, state: { $in: liveStates } }).session(session)) {
       fail('Resume or close your current move before starting another.');
     }
@@ -289,6 +294,9 @@ async function changeActiveMove(job, worker, action, body, session) {
   if (!liveStates.includes(job.state)) fail('This move no longer accepts worker changes.');
   if (action === 'resume') {
     if (job.state !== 'paused') fail('This move is already active.');
+    if (await SlotInspection.exists({ warehouse, worker: worker._id, state: 'checking' }).session(session)) {
+      fail('Finish or pause your current slot inspection before resuming this move.');
+    }
     if (await MakeSpaceJob.exists({ warehouse, worker: worker._id, _id: { $ne: job._id }, state: 'active' }).session(session)) {
       fail('Finish or pause your active move before resuming this one.');
     }
@@ -464,7 +472,7 @@ export async function adminMoves(query) {
     MakeSpaceJob.countDocuments({ warehouse, state: 'freed', closedAt: { $gte: startOfDay(), $lt: dayEnd(dayKey()) } }),
   ]);
   const empty = await Slot.aggregate([
-    { $match: { ...shelfFilter, cbm: { $gt: 0 }, makeSpaceJob: null, returnCapacityCbm: { $in: [0, null] },
+    { $match: { ...shelfFilter, cbm: { $gt: 0 }, makeSpaceJob: null, slotInspection: null, returnCapacityCbm: { $in: [0, null] },
       $or: [{ occupiedCbm: null }, { occupiedCbm: { $gte: 0, $lte: cbmEpsilon } }] } },
     { $lookup: { from: SlotItem.collection.name, localField: '_id', foreignField: 'slot', as: 'stock' } },
     { $match: { stock: { $not: { $elemMatch: { qty: { $gt: 0 } } } } } }, { $count: 'slots' },
