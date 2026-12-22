@@ -241,17 +241,27 @@ test('photo evidence stays with the worker completion and expires independently'
       await page.waitForURL(url => !url.pathname.endsWith('/login'));
       return page;
     }
+    async function choosePhoto(page, dialog, button, capture, name) {
+      const pendingPicker = page.waitForEvent('filechooser');
+      await dialog.getByRole('button', { name: button, exact: true }).click();
+      const picker = await pendingPicker;
+      assert.equal(await picker.element().getAttribute('capture'), capture);
+      await picker.setFiles({ name, mimeType: 'image/png', buffer: picture });
+    }
     const packerPage = await open(packer);
     await packerPage.goto(browserOrigin + '/packing/orders/' + handoff.id);
     await packerPage.getByRole('button', { name: 'Mark packed', exact: true }).click();
     let dialog = packerPage.getByRole('dialog', { name: 'Mark packed' });
-    await dialog.locator('input[type=file]').setInputFiles({ name: 'cartons.png', mimeType: 'image/png', buffer: picture });
+    await choosePhoto(packerPage, dialog, 'Choose from gallery', null, 'cartons.png');
     await dialog.getByRole('img', { name: 'Selected photo 1' }).waitFor();
+    await choosePhoto(packerPage, dialog, 'Replace photo 1', null, 'replacement.png');
+    assert.equal(await dialog.getByRole('img', { name: /^Selected photo/ }).count(), 1);
     await dialog.getByRole('button', { name: 'View selected photo 1' }).click();
     assert.equal(await dialog.getByRole('button', { name: 'Minimize selected photo 1' }).getAttribute('aria-expanded'), 'true');
     await dialog.getByRole('button', { name: 'Minimize selected photo 1' }).click();
-    for (let number = 2; number <= 4; number++) {
-      await dialog.locator('input[type=file]').setInputFiles({ name: 'carton-' + number + '.png', mimeType: 'image/png', buffer: picture });
+    await choosePhoto(packerPage, dialog, 'Take photo', 'environment', 'carton-2.png');
+    for (let number = 3; number <= 4; number++) {
+      await dialog.locator('input[capture="environment"]').setInputFiles({ name: 'carton-' + number + '.png', mimeType: 'image/png', buffer: picture });
     }
     await packerPage.setViewportSize({ width: 390, height: 550 });
     const confirmPosition = await dialog.getByRole('button', { name: 'Confirm packed', exact: true }).boundingBox();
@@ -314,6 +324,9 @@ test('photo evidence stays with the worker completion and expires independently'
     await driverPage.getByRole('button', { name: 'Mark delivered', exact: true }).click();
     dialog = driverPage.getByRole('dialog', { name: 'Mark delivered' });
     await dialog.getByText('Confirm that the customer received the complete order.').waitFor();
+    await choosePhoto(driverPage, dialog, 'Choose from gallery', null, 'handoff.png');
+    await dialog.getByRole('img', { name: 'Selected photo 1' }).waitFor();
+    await dialog.getByRole('button', { name: 'Remove photo 1', exact: true }).click();
     await dialog.getByRole('checkbox', { name: 'Unable to provide a photo' }).check();
     await dialog.getByRole('textbox', { name: /Why couldn/ }).fill('Reception prohibits photography.');
     await dialog.getByRole('button', { name: 'Confirm delivered', exact: true }).click();

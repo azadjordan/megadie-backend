@@ -230,6 +230,31 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     assert.deepEqual(state.writes, []);
   });
 
+  await t.test('packing proof can select and replace gallery photos and take camera photos', async t => {
+    const { page, state } = await fixture(t, 390, { daytime: true, readyToPack: true });
+    state.todo = 1;
+    await page.goto(origin + '/packing');
+    await page.getByRole('button', { name: 'Mark packed', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Mark packed', exact: true });
+    const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+iR1sAAAAASUVORK5CYII=', 'base64');
+    async function pick(button, capture, name) {
+      const pending = page.waitForEvent('filechooser');
+      await dialog.getByRole('button', { name: button, exact: true }).click();
+      const chooser = await pending;
+      assert.equal(await chooser.element().getAttribute('capture'), capture);
+      await chooser.setFiles({ name, mimeType: 'image/png', buffer: picture });
+    }
+    await pick('Choose from gallery', null, 'gallery.png');
+    await dialog.getByRole('img', { name: 'Selected photo 1' }).waitFor();
+    await pick('Replace photo 1', null, 'replacement.png');
+    assert.equal(await dialog.getByRole('img', { name: /^Selected photo/ }).count(), 1);
+    await pick('Take photo', 'environment', 'camera.png');
+    await dialog.getByRole('img', { name: 'Selected photo 2' }).waitFor();
+    await pick('Retake photo 2', 'environment', 'camera-replacement.png');
+    assert.equal(await dialog.getByRole('img', { name: /^Selected photo/ }).count(), 2);
+    assert.deepEqual(state.writes, []);
+  });
+
   await t.test('daily history and totals clear at Dubai midnight even if refresh fails', async t => {
     const { page, state } = await fixture(t);
     await page.goto(origin + '/packing?tab=recent');
