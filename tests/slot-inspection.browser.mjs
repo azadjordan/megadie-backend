@@ -39,7 +39,7 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
     if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
     if (path === '/packing/my-work') return reply({ groups: { todo: empty, waiting: empty }, makeSpaceAvailable: false });
     if (path === '/packing/check-slots' && method === 'GET') return reply({ data: {
-      target: 10, todayCount: job?.state === 'completed' ? 2 : 0,
+      target: 8, todayCount: job?.state === 'completed' ? 2 : 0,
       options: [{ id: slotId, label: 'A1-AE1', checkedAt: null, products: 1, available: !job || job.state === 'completed' },
         { id: linkedSlotId, label: 'A2-AE1', checkedAt: null, products: 1, available: !job || job.shelves.length === 1 }],
       active: job?.state === 'checking' ? job : null, pending: [],

@@ -198,11 +198,13 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     ));
     t.after(() => Slot.deleteMany({ _id: { $in: emptyShelves.map(shelf => shelf._id) } }));
 
-    const { product, slots: [source, destination] } = await seed('A', [3, 4, 0]);
+    const { product, slots: [source, destination, spare] } = await seed('A', [3, 4, 0]);
     const alternative = await Slot.create({ store: 'AE1', unit: 'B', position: 16, cbm: 0.01, occupiedCbm: 0.004 });
     await SlotItem.create({ product, slot: alternative._id, qty: 4 });
     const [overview, list] = await Promise.all([call(base), call(base + '/check', { body: {} })]);
     assert.equal(overview.enabled, true);
+    assert.deepEqual(overview.progress, { target: 0, completed: 0 });
+    assert.deepEqual(overview.inspections, { target: 8, completed: 0 });
     assert.deepEqual(overview.routes.map(row => row.source.id), [id(source)], 'the default overview includes the shortlist without overlapping moves');
     assert.equal(overview.routes[0].grouped, 1);
     assert.ok(list.check.checkedAt);
@@ -215,6 +217,10 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.deepEqual(await visibleRoutes(), [id(destination)]);
     await call(base + '/shelves/' + source._id + '/skip?day=' + day, { method: 'DELETE' });
     assert.deepEqual(await visibleRoutes(), [id(source)]);
+    const emptyIds = [spare._id, ...emptyShelves.map(s => s._id)];
+    await Slot.updateMany({ _id: { $in: emptyIds } }, { $set: { isActive: false } });
+    assert.equal((await call(base, { actor: other })).progress.target, overview.progress.target);
+    await Slot.updateMany({ _id: { $in: emptyIds } }, { $set: { isActive: true } });
     const route = overview.routes[0];
     assert.equal(id(route.steps[0].destination.id), id(destination));
     const key = randomUUID();
@@ -247,6 +253,9 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     await Slot.updateOne({ _id: source._id }, { $set: { occupiedCbm: 1e-12, fillPercent: 1e-8 } });
     const freed = await action(placed, 'finish', { verified: true });
     assert.equal(freed.state, 'freed');
+    const shared = await call(base, { actor: other });
+    assert.deepEqual(shared.progress, { target: 0, completed: 1 });
+    assert.deepEqual(shared.inspections, { target: 8, completed: 2 });
     assert.equal((await Slot.findById(source)).occupiedCbm, 0);
     assert.equal((await dashboard()).emptyNow, before.emptyNow + 1);
     assert.equal((await SlotItem.findOne({ slot: destination._id, product })).qty, 7);
@@ -583,8 +592,9 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     await suggestion.waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Undo', exact: true }).click();
     await suggestion.waitFor();
-    const badge = Number(await makeSpaceTab.locator('[aria-hidden="true"]').textContent());
-    assert.equal(badge, await page.getByRole('region', { name: 'Suggested moves' }).locator('article').count());
+    await makeSpaceTab.getByText('Optional today').waitFor();
+    assert.equal(await makeSpaceTab.locator('[aria-hidden="true"]').count(), 0);
+    assert.ok(await page.getByRole('region', { name: 'Suggested moves' }).locator('article').count());
     await recentTab.click();
     await page.getByRole('heading', { name: 'Packing and deliveries', exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Move history', exact: true }).count(), 0);
@@ -640,7 +650,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.equal((await SlotItem.findOne({ slot: partialDestination._id, product: partialProduct })).qty, 5);
     assert.equal((await SlotItem.findOne({ slot: partialSource._id, product: secondProduct })).qty, 1);
     await page.getByRole('link', { name: 'Back to Organize Stock', exact: true }).click();
-    await makeSpaceTab.getByText('In progress', { exact: true }).waitFor();
+    await makeSpaceTab.getByText('Move in progress', { exact: true }).waitFor();
     await page.getByRole('link', { name: 'Continue move', exact: true }).click();
     await page.getByRole('button', { name: 'Resume move', exact: true }).click();
     await page.getByRole('button', { name: 'Confirm placed in ' + partialDestination.label, exact: true }).click();
@@ -715,6 +725,6 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
       await stagedPage.getByRole('heading', { name: 'Slot freed', exact: true }).waitFor();
       await stagedPage.getByRole('link', { name: 'Back to Organize Stock', exact: true }).click();
     }
-    await stagedPage.getByText('No suggested moves right now.', { exact: true }).waitFor();
+    await stagedPage.getByText('No suitable moves right now. Check again later.', { exact: true }).waitFor();
   });
 });

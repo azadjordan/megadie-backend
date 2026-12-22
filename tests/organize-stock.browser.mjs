@@ -73,6 +73,9 @@ for (const width of [320, 1280]) test('Organize Stock from suggestion through ve
   const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   try {
     await page.goto(origin + '/packing/make-space');
+    await page.getByRole('link',{name:'Check Slots',exact:true}).getByText('0 / 8 checked').waitFor();
+    await page.getByRole('link',{name:'Organize Stock',exact:true}).getByText('0 / 2 moves').waitFor();
+    await page.getByRole('progressbar', { name: 'Daily movements' }).waitFor();
     await click('Review move');
     await click('Check slots');
     await page.getByText('Destination · 1 of 2').waitFor();

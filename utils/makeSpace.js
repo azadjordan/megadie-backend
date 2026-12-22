@@ -1,5 +1,5 @@
 import { organizePair, pairFitKey, planOrganization } from './organizeStockPlanner.js';
-import { beginMoveCheck, changeMoveCheck } from './slotInspection.js';
+import { inspectionProgress, beginMoveCheck, changeMoveCheck } from './slotInspection.js';
 import { currentPair, pairIds, processCheck, recheckPair, rememberPair, verifiedResult, verifyPlan } from './organizeStock.js';
 import mongoose from 'mongoose';
 import Slot from '../models/slotModel.js';
@@ -7,11 +7,11 @@ import SlotItem from '../models/slotItemModel.js';
 import Product from '../models/productModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
 import User from '../models/userModel.js';
-import { MakeSpaceJob, MakeSpaceCheck } from '../models/makeSpaceJobModel.js';
+import { InventoryDay, MakeSpaceJob, MakeSpaceCheck } from '../models/makeSpaceJobModel.js';
 import SlotInspection from '../models/slotInspectionModel.js';
 import { transaction } from './orderReservations.js';
 import { lockSlotWrites, ReservationError } from './slotWriteGuard.js';
-import { fillCeiling, findMoveRoutes, readBlockedShelfIds, readMoveShelves, shelfFilter, tokenFor, warehouse } from './makeSpacePlanner.js';
+import { availableShelf, fillCeiling, findMoveRoutes, readBlockedShelfIds, readMoveShelves, shelfFilter, tokenFor, warehouse } from './makeSpacePlanner.js';
 import { cbmEpsilon, transferSlotStock } from './transferSlotStock.js';
 import { logInventoryMovement } from './inventoryMovement.js';
 import { applySlotOccupancyDelta } from './slotOccupancy.js';
@@ -73,6 +73,36 @@ async function previousFailedKeys(session = null) {
   return jobs.flatMap(job => job.fitFailures.map(failure => failure.key));
 }
 
+const reserve = { low: 15, comfortable: 20 };
+export function movementTarget(empty, total) {
+  if (!total) return 0;
+  return empty * 100 < total * reserve.low ? 2 : empty * 100 < total * reserve.comfortable ? 1 : 0;
+}
+
+async function dailyProgress(shelves, day, jobs) {
+  const key = { _id: warehouse + ':' + day };
+  let snapshot = await InventoryDay.findById(key._id).lean();
+  if (!snapshot) {
+    const total = shelves.length;
+    const empty = shelves.filter(slot => !slot.items.length && availableShelf(slot)).length;
+    const target = movementTarget(empty, total);
+    if (!total) return { target, completed: 0 };
+    snapshot = await InventoryDay.findOneAndUpdate(key,
+      { $setOnInsert: { warehouse, day, total, empty, target } }, { upsert: true, new: true }).lean();
+  }
+  const start = startOfDay(day), end = dayEnd(day);
+  const completed = jobs.filter(job => job.closedAt >= start && job.closedAt < end &&
+    (job.state === 'freed' || (job.state === 'closed' && job.grouped > 0 &&
+      ['grouped', 'partial', 'admin_reconciled'].includes(job.closedReason)))).length;
+  return { target: snapshot.target, completed };
+}
+
+async function recentJobs() {
+  return MakeSpaceJob.find({ warehouse, state: { $in: terminalStates },
+    closedAt: { $gte: new Date(Date.now() - 7 * 86400000) }, 'placements.0': { $exists: true } })
+    .select('closedAt state closedReason grouped placements.destination.id placements.items.productId').lean();
+}
+
 export async function makeSpaceOverview(actor) {
   const enabled = actor.isWorker && makeSpaceEnabled();
   const day = dayKey();
@@ -81,11 +111,16 @@ export async function makeSpaceOverview(actor) {
     MakeSpaceCheck.findOne({ warehouse, worker: actor._id, day }).select('checkedAt suggestions skipped').lean(),
   ]);
   const issue = active ? null : await MakeSpaceJob.findOne({ warehouse, worker: actor._id, state: 'issue' }).sort({ updatedAt: -1 }).lean();
-  const suggestions = enabled && !active ? await readSuggestions(check?.skipped) : { level: null, routes: [], dismissedAll: false };
+  const [shelves, jobs] = enabled ? await Promise.all([readMoveShelves(null, { organize: true }), recentJobs()]) : [];
+  const [inspections, progress, suggestions] = await Promise.all([
+    enabled ? inspectionProgress(shelves, day) : null,
+    enabled ? dailyProgress(shelves, day, jobs) : null,
+    enabled && !active ? readSuggestions(check?.skipped, shelves, jobs) : { level: null, routes: [], dismissedAll: false },
+  ]);
   return {
     workflow: 'organize', enabled, active: active || issue ? view(active || issue) : null, day,
     check: check?.checkedAt ? { checkedAt: check.checkedAt, suggestions: check.suggestions } : null,
-    ...suggestions,
+    progress, inspections, ...suggestions,
   };
 }
 
@@ -95,9 +130,18 @@ async function saveCheck(actor, day, suggested) {
     { upsert: true, new: true }).select('checkedAt suggestions').lean();
 }
 
-async function readSuggestions(skipped = []) {
-  const [shelves, failedKeys] = await Promise.all([readMoveShelves(null, { organize: true }), previousFailedKeys()]);
-  return planOrganization(shelves, { failedKeys, skipped: skipped.map(id) });
+async function readSuggestions(skipped = [], shelves, jobs) {
+  const [stock, history, failedKeys] = await Promise.all([
+    shelves ?? readMoveShelves(null, { organize: true }), jobs ?? recentJobs(), previousFailedKeys(),
+  ]);
+  const recent = new Set();
+  for (const job of history) {
+    if (job.closedReason === 'restored') continue;
+    for (const placement of job.placements) {
+      for (const item of placement.items) recent.add(id(placement.destination.id) + ':' + id(item.productId));
+    }
+  }
+  return planOrganization(stock, { failedKeys, skipped: skipped.map(id), recent });
 }
 
 export async function checkMoves(actor) {
@@ -481,7 +525,11 @@ async function resolveMove(job, actor, body, session) {
       if (wasGrouped && !job.resolutions.some(row => id(row.productId) === key)) job.grouped--;
     }
     if (job.issue?.previousState === 'freed' && id(correction.to?.id) !== id(job.source.id)) job.state = 'freed';
-    else await closeJob(job, session, 'admin_reconciled');
+    else {
+      const previousClose = job.closedAt;
+      await closeJob(job, session, 'admin_reconciled');
+      if (previousClose) job.closedAt = previousClose;
+    }
   } else fail('Choose a resolution for the move.', 400);
   job.resolutions.push({ kind: body.outcome, note, actor: actor._id, at: new Date(), ...correction });
   job.issue = undefined;

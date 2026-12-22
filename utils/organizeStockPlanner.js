@@ -24,7 +24,7 @@ export function pairFitKey(source, target, from = snapshot(source), to = snapsho
   return tokenFor(id(source) < id(target) ? [from, to] : [to, from]);
 }
 
-function evaluate(source, target, failed) {
+function evaluate(source, target, failed, recent) {
   const room = target.cbm - Math.max(target.occupied, target.occupiedCbm ?? 0);
   if (room <= 0) return null;
   const existing = new Set(target.items.map(row => row.productId));
@@ -58,7 +58,9 @@ function evaluate(source, target, failed) {
   const projectedFill = Math.round(100 * (target.cbm - room + items.reduce((n, i) => n + volume(i), 0)) / target.cbm);
   // Both benefits matter. Extra varieties, handling, checks and walking cost
   // points, so a short consolidation can beat a long, difficult shelf clearing.
-  const score = (frees ? 56 : 0) + grouped * 32 - added * 8 - Math.max(0, varieties - 2) * 7 -
+  // Lower priority only. A recently consolidated line can still be worth moving.
+  const repeated = recent && items.some(item => recent.has(id(source) + ':' + item.productId));
+  const score = (frees ? 56 : 0) + grouped * 40 - added * 12 - (repeated ? 28 : 0) - Math.max(0, varieties - 2) * 7 -
     lines - Math.min(30, units * 0.7) - (same ? Math.min(distance, 10) : 9) -
     (units === 1 && !frees ? 14 : 0) - (projectedFill > 95 ? 5 : 0);
   const from = snapshot(source);
@@ -77,7 +79,7 @@ export function organizePair(shelves, sourceId, destinationId, { failedKeys = []
     ? evaluate(source, target, new Set(failedKeys)) : null;
 }
 
-export function planOrganization(shelves, { failedKeys = [], skipped = [] } = {}) {
+export function planOrganization(shelves, { failedKeys = [], skipped = [], recent } = {}) {
   const occupied = shelves.filter(slot => eligible(slot));
   const failed = new Set(failedKeys);
   const hidden = new Set(skipped);
@@ -86,7 +88,7 @@ export function planOrganization(shelves, { failedKeys = [], skipped = [] } = {}
   for (const source of occupied) {
     for (const target of occupied) {
       if (source === target) continue;
-      const route = evaluate(source, target, failed);
+      const route = evaluate(source, target, failed, recent);
       if (!route) continue;
       if (hidden.has(id(source)) || hidden.has(id(target))) dismissed = true;
       else candidates.push(route);

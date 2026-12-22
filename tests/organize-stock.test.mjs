@@ -1,3 +1,4 @@
+import { movementTarget, makeSpaceOverview } from '../utils/makeSpace.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -67,6 +68,7 @@ test('inspection, transfer, repeat requests and final verification retain unrela
   const saved = await f.act('finish',{verified:true});
   assert.equal(saved.closedReason,'grouped');
   assert.equal(saved.grouped,1);
+  assert.equal((await makeSpaceOverview(f.worker)).progress.completed, 1);
   assert.ok(f.slots.every(s => !s.slotInspection && !s.makeSpaceJob));
 });
 
@@ -108,6 +110,7 @@ test('a partial transfer holds both slots through final verification and suppres
   assert.deepEqual(f.counts(),[[3,3],[18,0]]);
   const result = await f.act('finish',{verified:true});
   assert.equal(result.closedReason,'partial');
+  assert.equal((await makeSpaceOverview(f.worker)).progress.completed, result.grouped ? 1 : 0);
   assert.equal(result.grouped,0);
   assert.deepEqual(await f.suggested(),[]);
 });
@@ -120,6 +123,7 @@ test('a worker can reverse only a protected placement, once, with an audit trail
   await f.act('place',{destinationId:f.destinationId});
   const body={verified:true,version:3,requestId:randomUUID()};
   assert.equal((await f.act('restore',body)).closedReason,'restored');
+  assert.equal((await makeSpaceOverview(f.worker)).progress.completed, 0);
   await f.act('restore',body);
   assert.deepEqual(f.counts(),[[0,3],[16,0]]);
   assert.equal(f.movements.length,2);
@@ -172,4 +176,13 @@ test('recheck reclaims the pair for physical counts before placement', async t =
   assert.equal((await f.act('complete',{sheets})).phase,'ready');
   assert.equal(f.movements.length,1);
   assert.ok(f.slots.every(s => !s.slotInspection && s.makeSpaceJob));
+});
+
+test('reserve thresholds and recent placement ranking', () => {
+  assert.deepEqual([43,44,57,58].map(n => movementTarget(n,288)), [2,1,1,0]);
+  assert.deepEqual([14,15,20].map(n => movementTarget(n,100)), [2,1,0]);
+  assert.equal(movementTarget(0,0),0);
+  const shelves = [slot('A1',{Blue:1}),slot('A2',{Blue:4})];
+  assert.equal(planOrganization(shelves).routes[0].source.id,'A1');
+  assert.equal(planOrganization(shelves,{recent:new Set(['A1:Blue'])}).routes[0].source.id,'A2');
 });

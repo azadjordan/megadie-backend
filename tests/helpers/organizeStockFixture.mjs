@@ -10,7 +10,7 @@ import User from '../../models/userModel.js';
 import OrderAllocation from '../../models/orderAllocationModel.js';
 import StockReturn from '../../models/stockReturnModel.js';
 import InventoryMovement from '../../models/inventoryMovementModel.js';
-import { MakeSpaceCheck, MakeSpaceJob } from '../../models/makeSpaceJobModel.js';
+import { InventoryDay, MakeSpaceCheck, MakeSpaceJob } from '../../models/makeSpaceJobModel.js';
 import { getMove, makeSpaceOverview, startMove, updateMove } from '../../utils/makeSpace.js';
 
 const oid = () => new mongoose.Types.ObjectId();
@@ -44,11 +44,14 @@ export function fixture(t, { from = [5, 3], to = [16, 0] } = {}) {
   const mock = (...args) => t.mock.method(...args);
   mock(mongoose, 'startSession', async () => ({ withTransaction: cb => cb(), async endSession() {} }));
   mock(User, 'findOneAndUpdate', () => query(worker));
+  let daily;
+  mock(InventoryDay, 'findById', () => query(daily));
+  mock(InventoryDay, 'findOneAndUpdate', (_, update) => query(daily ??= update.$setOnInsert));
   mock(MakeSpaceCheck, 'findOne', () => query(null));
   for (const [model, list] of [[SlotInspection, inspections], [MakeSpaceJob, jobs]]) {
     mock(model, 'findOne', filter => query(find(list, filter)[0]));
     mock(model, 'exists', filter => query(Boolean(find(list, filter).length)));
-    mock(model, 'find', filter => query(find(list, filter)));
+    mock(model, 'find', filter => query(filter.closedAt ? list.filter(job => job.closedAt >= filter.closedAt.$gte && job.placements.length && matches(job.state,filter.state)) : find(list, filter)));
     mock(model.prototype, 'save', async function () {
       await this.validate();
       if (!list.includes(this)) list.push(this);

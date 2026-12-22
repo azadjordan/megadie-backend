@@ -11,7 +11,7 @@ import { readBlockedShelfIds, shelfFilter, tokenFor, warehouse } from './makeSpa
 import { setSlotOccupancy } from './slotOccupancy.js';
 import { logInventoryMovement } from './inventoryMovement.js';
 
-const target = 10;
+const target = 8;
 const openStates = ['checking', 'pending'];
 const productFields = 'name sku size packingUnit images cbm';
 const dayFormat = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai', year: 'numeric', month: '2-digit', day: '2-digit' });
@@ -382,9 +382,23 @@ function completedRows(inspections) {
   })));
 }
 
+function inspectionsForDay(day) {
+  const start = new Date(day + 'T00:00:00+04:00');
+  return SlotInspection.find({ warehouse, state: 'completed',
+    completedAt: { $gte: start, $lt: new Date(+start + 86400000) } }).select('shelves.slotId').lean();
+}
+
+export async function inspectionProgress(shelves, day) {
+  return { target, completed: countInspected(await inspectionsForDay(day), shelves) };
+}
+
+function countInspected(completed, shelves) {
+  const valid = new Set(shelves.map(slot => id(slot)));
+  return new Set(completedRows(completed).map(row => row.slotId).filter(key => valid.has(key))).size;
+}
+
 async function warehouseSummary() {
   const today = dayFormat.format(new Date());
-  const since = new Date(today + 'T00:00:00+04:00');
   const [slots, latest, checkedToday, open, stockCounts] = await Promise.all([
     Slot.find(shelfFilter).sort({ unit: 1, position: 1 }).lean(),
     SlotInspection.aggregate([
@@ -395,8 +409,7 @@ async function warehouseSummary() {
       { $group: { _id: '$shelves.slotId', checkedAt: { $first: '$completedAt' },
         workerName: { $first: '$workerName' }, correctionCount: { $first: '$shelves.correctionCount' } } },
     ]),
-    SlotInspection.find({ warehouse, state: 'completed', completedAt: { $gte: since } })
-      .select('shelves.slotId completedAt workerName').lean(),
+    inspectionsForDay(today),
     SlotInspection.find({ warehouse, state: { $in: openStates } })
       .select('worker workerName state organizeJob shelves.slotId shelves.label identificationSlots').lean(),
     SlotItem.aggregate([{ $match: { qty: { $gt: 0 } } }, { $group: { _id: '$slot', products: { $sum: 1 } } }]),
@@ -405,8 +418,7 @@ async function warehouseSummary() {
   const lastBySlot = new Map(latest.map(row => [id(row), row]));
   const productCounts = new Map(stockCounts.map(row => [id(row), row.products]));
   const pending = new Map(open.flatMap(job => job.shelves.map(shelf => [id(shelf.slotId), job])));
-  const validSlots = new Set(slots.map(id));
-  const todayCount = new Set(completedRows(checkedToday).map(row => row.slotId).filter(slotId => validSlots.has(slotId))).size;
+  const todayCount = countInspected(checkedToday, slots);
   const rows = slots.map(slot => {
     const last = lastBySlot.get(id(slot));
     const task = pending.get(id(slot));

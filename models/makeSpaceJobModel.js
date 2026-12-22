@@ -41,6 +41,7 @@ const jobSchema = new Schema({
   closedAt: Date,
   closedReason: String,
 }, { timestamps: true });
+jobSchema.index({ warehouse: 1, closedAt: -1 });
 jobSchema.index({ worker: 1, startKey: 1 }, { unique: true });
 jobSchema.index({ worker: 1, state: 1, updatedAt: -1 });
 jobSchema.index({ warehouse: 1, state: 1, updatedAt: -1 });
@@ -59,3 +60,8 @@ checkSchema.index({ warehouse: 1, day: 1 });
 
 export const MakeSpaceJob = mongoose.model('MakeSpaceJob', jobSchema);
 export const MakeSpaceCheck = mongoose.model('MakeSpaceCheck', checkSchema);
+
+// The built-in unique _id makes concurrent first visits share a single target.
+export const InventoryDay = mongoose.model('InventoryDay', new Schema({
+  _id: String, warehouse: String, day: String, total: Number, empty: Number, target: Number,
+}));
