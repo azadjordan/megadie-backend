@@ -61,7 +61,7 @@ async function checkWorkerAvailable(worker, session, exceptId) {
     fail('Finish or pause your current inspection first.');
   }
   if (await MakeSpaceJob.exists({ warehouse, worker: worker._id, state: 'active' }).session(session)) {
-    fail('Finish or pause your current Make space move first.');
+    fail('Finish or pause your current Organize Stock task first.');
   }
 }
 
@@ -227,7 +227,7 @@ async function saveCounts(inspection, worker, body, session) {
           type: quantity > previousQty ? 'ADJUST_IN' : 'ADJUST_OUT',
           product: productId, slot: shelf.slotId, qty: Math.abs(quantity - previousQty),
           unitCbm: product.cbm, actor: worker._id, note: 'Physical slot inspection',
-          meta: { correction: true, slotInspection: inspection._id, attemptId: body.requestId, previousQty, actualQty: quantity },
+          meta: { correction: true, ...(inspection.organizeJob ? { makeSpaceJob: inspection.organizeJob } : {}), slotInspection: inspection._id, attemptId: body.requestId, previousQty, actualQty: quantity },
         }, session);
       }
     }
@@ -287,6 +287,51 @@ async function pauseInspection(inspection, body, session) {
   }
 }
 
+async function linkShelf(inspection, body, session) {
+  const slotId = requireId(body.slotId);
+  if (inspection.shelves.some(shelf => id(shelf.slotId) === slotId)) fail('That slot is already included.');
+  const marked = await saveDrafts(inspection, body.sheets, session);
+  inspection.identificationSlots = [...new Set([...inspection.identificationSlots.map(id), ...marked])];
+  const [shelf] = await claimShelves(inspection, [slotId], session);
+  inspection.shelves.push(shelf);
+}
+
+// Run inside the move transaction. Only the owning job can release these
+// holds or hand them off to a placement. Destination comes first.
+export async function beginMoveCheck(job, session) {
+  const ids = [job.steps[0].destination.id, job.source.id];
+  const inspection = new SlotInspection({ warehouse, worker: job.worker, workerName: job.workerName,
+    organizeJob: job._id, startKey: 'organize-' + job._id + '-' + job.version, startSlot: ids[0] });
+  inspection.shelves = await claimShelves(inspection, ids, session);
+  await inspection.save({ session });
+  job.phase = 'checking';
+  job.inspection = inspection._id;
+}
+
+export async function changeMoveCheck(job, body, session) {
+  const inspection = await SlotInspection.findOne({ _id: job.inspection, worker: job.worker,
+    organizeJob: job._id, state: 'checking' }).session(session);
+  if (!inspection) fail('This check changed. Reload the current move.');
+  if (body.action === 'add_slot') {
+    await linkShelf(inspection, body, session);
+  } else if (body.action === 'complete' || body.action === 'destination_only') {
+    if (body.action === 'destination_only') {
+      if (inspection.shelves.length !== 2 || inspection.identificationSlots.length) fail('Finish the linked check before stopping.');
+      inspection.shelves = [inspection.shelves[0]];
+    }
+    await saveCounts(inspection, { _id: job.worker }, body, session);
+  } else if (['pause', 'close', 'does_not_fit'].includes(body.action)) {
+    await pauseInspection(inspection, body, session);
+    if (!inspection.identificationSlots.length) inspection.state = 'cancelled';
+    // Follow-up counts continue through ordinary Check Slots, even if a new
+    // movement is no longer possible. Preserve their link in movement history.
+    if (inspection.state === 'pending') inspection.organizeJob = undefined;
+  } else fail('Finish checking the slots before moving stock.');
+  inspection.version += 1;
+  await inspection.save({ session });
+  return inspection.state;
+}
+
 export async function updateInspection(actor, key, body) {
   const requestId = requireKey(body.requestId);
   if (!validCount(body.version)) fail('Reload the inspection before saving.', 400);
@@ -299,6 +344,7 @@ export async function updateInspection(actor, key, body) {
       if (prior.signature !== signature) fail('This request already saved different progress.');
       return view(inspection);
     }
+    if (inspection.organizeJob && inspection.state === 'checking') fail('Continue this check in Organize Stock.');
     if (inspection.version !== body.version) fail('Inspection progress changed. Reload before continuing.');
     if (body.action === 'resume' && inspection.state === 'pending') {
       await checkWorkerAvailable(worker, session, inspection._id);
@@ -313,12 +359,7 @@ export async function updateInspection(actor, key, body) {
       });
       inspection.state = 'checking';
     } else if (body.action === 'add_slot' && inspection.state === 'checking') {
-      const slotId = requireId(body.slotId);
-      if (inspection.shelves.some(shelf => id(shelf.slotId) === slotId)) fail('That slot is already included.');
-      const marked = await saveDrafts(inspection, body.sheets, session);
-      inspection.identificationSlots = [...new Set([...inspection.identificationSlots.map(id), ...marked])];
-      const [shelf] = await claimShelves(inspection, [slotId], session);
-      inspection.shelves.push(shelf);
+      await linkShelf(inspection, body, session);
     } else if (body.action === 'complete' && inspection.state === 'checking') {
       await saveCounts(inspection, worker, body, session);
     } else if (body.action === 'pause' && inspection.state === 'checking') {
@@ -357,7 +398,7 @@ async function warehouseSummary() {
     SlotInspection.find({ warehouse, state: 'completed', completedAt: { $gte: since } })
       .select('shelves.slotId completedAt workerName').lean(),
     SlotInspection.find({ warehouse, state: { $in: openStates } })
-      .select('worker workerName state shelves.slotId shelves.label identificationSlots').lean(),
+      .select('worker workerName state organizeJob shelves.slotId shelves.label identificationSlots').lean(),
     SlotItem.aggregate([{ $match: { qty: { $gt: 0 } } }, { $group: { _id: '$slot', products: { $sum: 1 } } }]),
   ]);
   const blocked = await readBlockedShelfIds(slots.map(slot => slot._id));
@@ -389,7 +430,7 @@ export async function inspectionOverview(actor) {
     .sort((left, right) => Number(new Date(left.checkedAt || 0)) - Number(new Date(right.checkedAt || 0)) ||
       left.label.localeCompare(right.label, undefined, { numeric: true }));
   return { target, todayCount: summary.todayCount, options,
-    active: active ? { id: id(active), shelves: active.shelves } : null,
+    active: active ? { id: id(active), organizeJob: active.organizeJob, shelves: active.shelves } : null,
     pending: own.filter(job => job.state === 'pending').map(job => ({
       id: id(job), shelves: job.shelves, needsIdentification: job.identificationSlots.length > 0,
     })) };

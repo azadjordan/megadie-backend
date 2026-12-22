@@ -5,7 +5,7 @@ const objectId = Schema.Types.ObjectId;
 const embedded = { _id: false };
 const location = new Schema({ id: objectId, label: String }, embedded);
 const item = new Schema({
-  productId: objectId, name: String, sku: String, size: String, unit: String, unitCbm: Number, quantity: Number,
+  productId: objectId, name: String, sku: String, size: String, image: String, unit: String, unitCbm: Number, quantity: Number,
 }, embedded);
 const stop = new Schema({ destination: location, items: [item], fitKey: String }, embedded);
 const attempt = new Schema({ key: String, action: String, signature: String }, embedded);
@@ -16,6 +16,13 @@ const jobSchema = new Schema({
   warehouse: { type: String, required: true },
   worker: { type: objectId, ref: 'User', required: true },
   workerName: String,
+  // No phase on legacy Make Space jobs. Keep their original recovery workflow.
+  phase: { type: String, enum: ['checking', 'ready', 'moving', 'verify', 'done'] },
+  inspection: { type: objectId, ref: 'SlotInspection' },
+  sourceBefore: { type: [item], default: undefined },
+  destinationBefore: { type: [item], default: undefined },
+  grouped: Number,
+  partial: Boolean,
   source: location,
   startKey: String,
   startToken: String,
@@ -28,7 +35,7 @@ const jobSchema = new Schema({
   attempts: { type: [attempt], select: false },
   issue,
   resolutions: [new Schema({ kind: String, note: String, at: Date, actor: objectId,
-    productId: objectId, quantity: Number, from: location, to: location }, embedded)],
+    productId: objectId, quantity: Number, correctsAttempt: String, from: location, to: location }, embedded)],
   fitFailures: [new Schema({ key: String, at: Date }, embedded)],
   planToken: String,
   closedAt: Date,

@@ -34,10 +34,10 @@ export async function readBlockedShelfIds(ids, session = null) {
   return blocked;
 }
 
-export async function readMoveShelves(session = null) {
-  const slots = await Slot.find(shelfFilter).sort({ unit: 1, position: 1 }).session(session).lean();
+export async function readMoveShelves(session = null, { organize = false, slotIds } = {}) {
+  const slots = await Slot.find(slotIds ? { ...shelfFilter, _id: { $in: slotIds } } : shelfFilter).sort({ unit: 1, position: 1 }).session(session).lean();
   const ids = slots.map(slot => slot._id);
-  const rows = await SlotItem.find({ slot: { $in: ids } }).populate('product', 'name sku size packingUnit cbm productType')
+  const rows = await SlotItem.find({ slot: { $in: ids } }).populate('product', 'name sku size packingUnit cbm productType' + (organize ? ' images color' : ''))
     .sort({ product: 1 }).session(session).lean();
   const blocked = await readBlockedShelfIds(ids, session);
   const bySlot = new Map();
@@ -57,6 +57,7 @@ export async function readMoveShelves(session = null) {
           !Number.isFinite(row.product.cbm) || row.product.cbm <= 0 || !row.product.packingUnit ||
           Math.abs(row.cbm - row.qty * row.product.cbm) > cbmEpsilon));
     const items = stock.filter(row => row.qty > 0).map(row => ({
+      ...(organize ? { image: row.product?.images?.[0], color: row.product?.color } : {}),
       productId: id(row.product), name: row.product?.name, sku: row.product?.sku,
       size: row.product?.size, unit: row.product?.packingUnit, unitCbm: row.product?.cbm, quantity: row.qty,
     }));

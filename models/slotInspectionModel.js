@@ -23,6 +23,7 @@ const schema = new Schema({
   warehouse: { type: String, required: true },
   worker: { type: objectId, ref: 'User', required: true },
   workerName: String,
+  organizeJob: { type: objectId, ref: 'MakeSpaceJob' },
   startKey: String,
   startSlot: objectId,
   version: { type: Number, default: 0 },

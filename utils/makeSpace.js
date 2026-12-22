@@ -1,3 +1,6 @@
+import { organizePair, pairFitKey, planOrganization } from './organizeStockPlanner.js';
+import { beginMoveCheck, changeMoveCheck } from './slotInspection.js';
+import { currentPair, pairIds, processCheck, recheckPair, rememberPair, verifiedResult, verifyPlan } from './organizeStock.js';
 import mongoose from 'mongoose';
 import Slot from '../models/slotModel.js';
 import SlotItem from '../models/slotItemModel.js';
@@ -8,7 +11,7 @@ import { MakeSpaceJob, MakeSpaceCheck } from '../models/makeSpaceJobModel.js';
 import SlotInspection from '../models/slotInspectionModel.js';
 import { transaction } from './orderReservations.js';
 import { lockSlotWrites, ReservationError } from './slotWriteGuard.js';
-import { availableShelf, fillCeiling, findMoveRoutes, planMoveSuggestions, readMoveShelves, shelfFilter, tokenFor, validateReviewedMove, warehouse } from './makeSpacePlanner.js';
+import { fillCeiling, findMoveRoutes, readBlockedShelfIds, readMoveShelves, shelfFilter, tokenFor, warehouse } from './makeSpacePlanner.js';
 import { cbmEpsilon, transferSlotStock } from './transferSlotStock.js';
 import { logInventoryMovement } from './inventoryMovement.js';
 import { applySlotOccupancyDelta } from './slotOccupancy.js';
@@ -49,7 +52,9 @@ function view(job) {
   const data = job.toObject ? job.toObject() : job;
   return {
     id: id(data), warehouse: data.warehouse, workerName: data.workerName, source: data.source, state: data.state,
-    version: data.version, steps: data.steps, originalSteps: data.originalSteps, placements: data.placements,
+    phase: data.phase, inspection: data.inspection,
+    ...(data.phase && data.state === 'active' ? { sourceBefore: data.sourceBefore, destinationBefore: data.destinationBefore } : {}),
+    grouped: data.grouped, partial: data.partial, version: data.version, steps: data.steps, originalSteps: data.originalSteps, placements: data.placements,
     closedAt: data.closedAt, closedReason: data.closedReason, issue: data.issue, resolutions: data.resolutions,
     updatedAt: data.updatedAt, lastAttempt: data.attempts?.at(-1)?.key,
   };
@@ -76,9 +81,9 @@ export async function makeSpaceOverview(actor) {
     MakeSpaceCheck.findOne({ warehouse, worker: actor._id, day }).select('checkedAt suggestions skipped').lean(),
   ]);
   const issue = active ? null : await MakeSpaceJob.findOne({ warehouse, worker: actor._id, state: 'issue' }).sort({ updatedAt: -1 }).lean();
-  const suggestions = enabled ? await readSuggestions(check?.skipped) : { level: null, routes: [], dismissedAll: false };
+  const suggestions = enabled && !active ? await readSuggestions(check?.skipped) : { level: null, routes: [], dismissedAll: false };
   return {
-    enabled, active: active || issue ? view(active || issue) : null, day,
+    workflow: 'organize', enabled, active: active || issue ? view(active || issue) : null, day,
     check: check?.checkedAt ? { checkedAt: check.checkedAt, suggestions: check.suggestions } : null,
     ...suggestions,
   };
@@ -91,12 +96,12 @@ async function saveCheck(actor, day, suggested) {
 }
 
 async function readSuggestions(skipped = []) {
-  const [shelves, failedKeys] = await Promise.all([readMoveShelves(), previousFailedKeys()]);
-  return planMoveSuggestions(shelves, { failedKeys, skipped: skipped.map(id) });
+  const [shelves, failedKeys] = await Promise.all([readMoveShelves(null, { organize: true }), previousFailedKeys()]);
+  return planOrganization(shelves, { failedKeys, skipped: skipped.map(id) });
 }
 
 export async function checkMoves(actor) {
-  if (!actor.isWorker || !makeSpaceEnabled()) fail('New Make space moves are currently paused.', 403);
+  if (!actor.isWorker || !makeSpaceEnabled()) fail('New Organize Stock tasks are currently paused.', 403);
   const day = dayKey();
   const previous = await MakeSpaceCheck.findOne({ warehouse, worker: actor._id, day }).select('checkedAt suggestions skipped').lean();
   const suggestions = await readSuggestions(previous?.skipped);
@@ -107,7 +112,7 @@ export async function checkMoves(actor) {
 }
 
 export async function setSourceSkipped(actor, sourceId, skipped, requestDay) {
-  if (!actor.isWorker || !makeSpaceEnabled()) fail('New Make space moves are currently paused.', 403);
+  if (!actor.isWorker || !makeSpaceEnabled()) fail('New Organize Stock tasks are currently paused.', 403);
   requireId(sourceId);
   const day = dayKey();
   const filter = { warehouse, worker: actor._id, day };
@@ -149,28 +154,29 @@ export async function startMove(actor, body) {
     const current = await lockStaff(actor, session);
     const existing = await MakeSpaceJob.findOne({ worker: current._id, startKey: key }).session(session);
     if (existing) {
-      if (existing.startToken !== body.token || id(existing.source.id) !== sourceId) fail('This start request was used for a different move.');
+      if (existing.startToken !== body.token || id(existing.source.id) !== sourceId ||
+        (existing.phase && (body.workflow !== 'organize' || id(existing.originalSteps[0].destination.id) !== body.destinationId))) fail('This start request was used for a different move.');
       return view(existing);
     }
-    if (!makeSpaceEnabled()) fail('New Make space moves are currently paused.', 403);
+    if (!makeSpaceEnabled()) fail('New Organize Stock tasks are currently paused.', 403);
     if (await SlotInspection.exists({ warehouse, worker: current._id, state: 'checking' }).session(session)) {
       fail('Finish or pause your current slot inspection before starting a move.');
     }
     if (await MakeSpaceJob.exists({ warehouse, worker: current._id, state: { $in: liveStates } }).session(session)) {
       fail('Resume or close your current move before starting another.');
     }
-    const shelves = await readMoveShelves(session);
-    const failedKeys = await previousFailedKeys(session);
+    if (body.workflow !== 'organize') fail('Reload Organize Stock to check both shelves before starting.');
+    const destinationId = requireId(body.destinationId);
     const check = await MakeSpaceCheck.findOne({ warehouse, worker: current._id, day: dayKey() })
       .select('skipped').session(session).lean();
-    const skipped = (check?.skipped ?? []).map(id);
-    if (skipped.includes(sourceId)) fail('This source was hidden for today. Undo the hide to review it again.');
-    const options = { sourceId, reviewedToken, failedKeys };
-    const route = body.steps === undefined ? findMoveRoutes(shelves, options)[0] : validateReviewedMove(shelves, { ...options, steps: body.steps });
-    if (!route) fail('This move changed. Refresh suggestions and review the current route.');
+    if (check?.skipped.some(key => [sourceId, destinationId].includes(id(key)))) fail('This move was hidden for today.');
+    const shelves = await readMoveShelves(session, { organize: true, slotIds: [sourceId, destinationId] });
+    const route = organizePair(shelves, sourceId, destinationId, { failedKeys: await previousFailedKeys(session) });
+    if (!route || route.token !== reviewedToken) fail('This move changed. Refresh and review the current suggestion.');
     const job = new MakeSpaceJob({ warehouse, worker: current._id, workerName: current.name,
       source: route.source, startKey: key, startToken: route.token, originalSteps: route.steps });
-    await claimRoute(job, route, shelves, session);
+    rememberPair(job, { route, source: shelves.find(s => id(s) === sourceId), target: shelves.find(s => id(s) === destinationId) });
+    await beginMoveCheck(job, session);
     await job.save({ session });
     return view(job);
   });
@@ -185,6 +191,12 @@ async function resumePlan(job, session = null, shelves = null) {
 
 export async function getMove(actor, key) {
   const job = await readJob(actor, key);
+  if (job.phase && job.inspection) {
+    const check = await SlotInspection.findOne({ _id: job.inspection, worker: job.worker }).select('shelves state version').lean();
+    const detail = actor.isAdmin || (job.state === 'active' && job.phase === 'checking');
+    return { ...view(job), check: check && (detail ? { id: id(check), ...check } :
+      { state: check.state, count: check.shelves.length }) };
+  }
   const next = job.state === 'paused' && job.steps.length ? await resumePlan(job) : null;
   return { ...view(job), resume: next };
 }
@@ -209,6 +221,7 @@ function verified(body) {
 
 async function closeJob(job, session, result) {
   await releaseSlots(job, session);
+  if (job.phase) job.phase = 'done';
   job.state = result === 'freed' ? 'freed' : 'closed';
   job.closedAt = new Date();
   job.closedReason = result;
@@ -231,6 +244,10 @@ function enteredQuantities(step, partial) {
 async function placeStock(job, actor, body, session) {
   const step = job.steps[0];
   if (!step || id(step.destination.id) !== body.destinationId) fail('This stop changed. Check the latest move instructions.');
+  if (job.phase) {
+    if (job.phase !== 'moving' || job.placements.length) fail('Review the checked shelves before placing stock.');
+    await verifyPlan(job, session);
+  }
   if (body.quantities !== undefined) verified(body);
   const quantities = enteredQuantities(step, body.quantities);
   const placed = step.items.filter(item => quantities.get(id(item.productId)) > 0)
@@ -253,8 +270,20 @@ async function placeStock(job, actor, body, session) {
     fail('A product’s volume or packing unit changed. Ask an admin to verify the placement.');
   }
   await transferSlotStock({ source, destination, items, quantities: bySlotItem, actor: actor._id, session,
-    maximumCbm: destination.cbm * fillCeiling, meta: { makeSpaceJob: job._id, attemptId: body.requestId } });
+    maximumCbm: destination.cbm * (job.phase ? 1 : fillCeiling), meta: { makeSpaceJob: job._id, attemptId: body.requestId } });
   job.placements.push({ destination: step.destination, items: placed, at: new Date(), actor: actor._id, attemptId: body.requestId });
+  if (job.phase) {
+    job.partial = !complete;
+    job.phase = 'verify';
+    if (!complete) {
+      job.fitFailures.push({ key: step.fitKey, at: new Date() });
+      // Suppress the failed pair at its actual post-transfer counts too.
+      const { source: from, target: to } = await currentPair(job, session);
+      if (from && to) job.fitFailures.push({ key: pairFitKey(from, to), at: new Date() });
+    }
+    job.steps = [];
+    return;
+  }
   if (complete) {
     job.steps.shift();
     return;
@@ -269,6 +298,17 @@ async function placeStock(job, actor, body, session) {
 async function finishMove(job, body, session) {
   verified(body);
   if (job.steps.length || !job.placements.length) fail('Save all placements before confirming the source shelf.');
+  if (job.phase) {
+    if (job.phase !== 'verify') fail('Confirm the placement first.');
+    await verifyClaims(job, pairIds(job), session);
+    const result = await verifiedResult(job, session);
+    job.grouped = result.grouped;
+    if (result.freed) {
+      await Slot.updateOne({ _id: job.source.id, makeSpaceJob: job._id },
+        { $set: { occupiedCbm: 0, fillPercent: 0 } }, { session });
+    }
+    return closeJob(job, session, result.freed ? 'freed' : job.partial ? 'partial' : 'grouped');
+  }
   const slots = await verifyClaims(job, [job.source.id], session);
   const source = slots.get(id(job.source.id));
   if (Math.abs(source.occupiedCbm ?? 0) > cbmEpsilon || await SlotItem.exists({ slot: source._id, qty: { $gt: 0 } }).session(session)) {
@@ -278,8 +318,80 @@ async function finishMove(job, body, session) {
   await closeJob(job, session, 'freed');
 }
 
+async function organizeAction(job, worker, action, body, session) {
+  if (job.state === 'paused') {
+    if (action === 'close') {
+      verified(body);
+      return closeJob(job, session, 'no_stock_moved');
+    }
+    if (action !== 'resume') fail('Resume the task before checking stock.');
+    if (await SlotInspection.exists({ worker: worker._id, warehouse, state: 'checking' }).session(session)) {
+      fail('Finish or pause your other inspection first.');
+    }
+    const resumed = await recheckPair(job, session, await previousFailedKeys(session));
+    if (!resumed) fail('This pair is no longer available. Finish any pending checks or close the task.');
+    return;
+  }
+  if (job.phase === 'checking') return processCheck(job, body, session, { claimRoute, closeJob, previousFailedKeys });
+  if (action === 'recheck' && ['ready', 'moving'].includes(job.phase)) {
+    verified(body);
+    await verifyClaims(job, pairIds(job), session);
+    await releaseSlots(job, session);
+    await beginMoveCheck(job, session);
+    return;
+  }
+  if (job.phase === 'ready' && action === 'begin') {
+    verified(body);
+    await verifyClaims(job, pairIds(job), session);
+    await verifyPlan(job, session);
+    job.phase = 'moving';
+    return;
+  }
+  if (job.phase === 'verify') {
+    if (action === 'finish') return finishMove(job, body, session);
+    if (action === 'restore') {
+      // Only the original receipt may be undone, once, before either hold
+      // is released. No free choice of product, quantity or destination.
+      verified(body);
+      const slots = await verifyClaims(job, pairIds(job), session);
+      await verifiedResult(job, session);
+      const [from, to] = pairIds(job);
+      const receipt = job.placements[0];
+      const quantities = new Map(receipt.items.map(item => [id(item.productId), item.quantity]));
+      const rows = await SlotItem.find({ slot: to, product: { $in: [...quantities.keys()] } }).session(session);
+      if (rows.length !== quantities.size) fail('Check the recorded placement first.');
+      await transferSlotStock({ source: slots.get(to), destination: slots.get(from), actor: worker._id, items: rows,
+        quantities: new Map(rows.map(row => [id(row), quantities.get(id(row.product))])), session,
+        meta: { makeSpaceJob: job._id, attemptId: body.requestId, correction: true, correctsAttempt: receipt.attemptId } });
+      for (const item of receipt.items) job.resolutions.push({ kind: 'restore', productId: item.productId,
+        from: receipt.destination, to: job.source, quantity: item.quantity, at: new Date(), actor: worker._id,
+        note: 'Worker confirmed the original shelf counts and returned the placement.' });
+      return closeJob(job, session, 'restored');
+    }
+    fail('Verify the saved placement before leaving this task.');
+  }
+  if (job.phase === 'moving' && action === 'place') return placeStock(job, worker, body, session);
+  if (['ready', 'moving'].includes(job.phase) && ['pause', 'does_not_fit', 'close'].includes(action)) {
+    verified(body);
+    if (action === 'pause') {
+      job.state = 'paused';
+      return releaseSlots(job, session);
+    }
+    if (action === 'does_not_fit') job.fitFailures.push({ key: job.steps[0].fitKey, at: new Date() });
+    return closeJob(job, session, 'no_stock_moved');
+  }
+  fail('Review the current task before continuing.');
+}
+
 async function changeActiveMove(job, worker, action, body, session) {
+  if (job.phase && action === 'report' && job.state === 'paused') fail('Resume this task before reporting a new issue.');
+  if (job.phase && (action !== 'report' || job.phase === 'checking') && liveStates.includes(job.state)) {
+    return organizeAction(job, worker, action, body, session);
+  }
   if (action === 'report') {
+    if (job.phase && (job.closedReason === 'restored' || (job.phase === 'done' && !job.placements.length))) {
+      fail('This task has no outstanding placement.');
+    }
     if (!['stock_differs', 'placement_wrong', 'uncertain'].includes(body.kind)) fail('Choose what happened.', 400);
     const note = typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '';
     if (!note) fail('Describe what you found and where the stock is.', 400);
@@ -335,12 +447,19 @@ async function resolveMove(job, actor, body, session) {
     body.recordedStockMatches !== true) {
     fail('Confirm the remaining stock matches its recorded locations and quantities before releasing the move.', 400);
   }
+  if (job.phase === 'checking' && job.state !== 'paused') {
+    if (body.outcome !== 'close') fail('No stock has moved. Close or finish the inspection first.');
+    await changeMoveCheck(job, { action: 'close' }, session);
+  }
   let correction;
   if (body.outcome === 'record_placement') {
     if (!Array.isArray(body.quantities)) fail('Enter how much of each SKU actually reached the destination.', 400);
     await placeStock(job, actor, body, session);
-    job.state = 'paused';
-    await releaseSlots(job, session, !job.steps.length);
+    if (job.phase) await finishMove(job, body, session);
+    else {
+      job.state = 'paused';
+      await releaseSlots(job, session, !job.steps.length);
+    }
   } else if (body.outcome === 'finish') {
     await finishMove(job, body, session);
   } else if (body.outcome === 'close') {
@@ -353,6 +472,14 @@ async function resolveMove(job, actor, body, session) {
       fail('Use the placement recovery for stock that changed shelves. Count corrections are for verified stock differences.');
     }
     correction = await correctMoveStock(job, actor, body, note, session);
+    // Only withdraw consolidation credit for the product under correction.
+    if (job.grouped) {
+      const key = id(correction.productId);
+      const original = job.sourceBefore.find(row => id(row.productId) === key);
+      const wasGrouped = original && job.destinationBefore.some(row => id(row.productId) === key) &&
+        job.placements[0].items.some(row => id(row.productId) === key && row.quantity === original.quantity);
+      if (wasGrouped && !job.resolutions.some(row => id(row.productId) === key)) job.grouped--;
+    }
     if (job.issue?.previousState === 'freed' && id(correction.to?.id) !== id(job.source.id)) job.state = 'freed';
     else await closeJob(job, session, 'admin_reconciled');
   } else fail('Choose a resolution for the move.', 400);
@@ -376,6 +503,17 @@ async function correctMoveStock(job, actor, body, note, session) {
     !Number.isSafeInteger(body.quantity) || body.quantity <= 0 || id(target) === id(receipt.destination.id))) {
     fail('Enter a positive quantity from this receipt and a different physical destination.', 400);
   }
+  if (moveLocation) {
+    // New corrections reference their receipt. For legacy records with no
+    // receipt key, conservatively count prior corrections from this shelf.
+    const placed = receipt.items.find(item => id(item.productId) === productId).quantity;
+    const corrected = job.resolutions.filter(row => row.kind === 'correct_location' && id(row.productId) === productId &&
+      (row.correctsAttempt ? row.correctsAttempt === receipt.attemptId : id(row.from?.id) === id(receipt.destination.id)))
+      .reduce((sum, row) => sum + row.quantity, 0);
+    if (corrected + body.quantity > placed) {
+      fail('Only ' + (placed - corrected) + ' units remain to correct on this placement.', 400);
+    }
+  }
   if (!moveLocation && (!touched.some(slot => id(slot) === id(target)) || !Number.isSafeInteger(body.quantity) || body.quantity < 0)) {
     fail('Enter the actual count at a shelf involved in this move.', 400);
   }
@@ -384,11 +522,10 @@ async function correctMoveStock(job, actor, body, note, session) {
   const changeProduct = await Product.findOneAndUpdate({ _id: productId }, { $inc: { inventoryRevision: 1 } },
     { new: true, session, timestamps: false }).select('cbm');
   if (!changeProduct?.cbm || !Number.isFinite(changeProduct.cbm) || changeProduct.cbm <= 0) fail('Review the recorded SKU volume first.');
-  if (await OrderAllocation.exists({ slot: { $in: slots }, product: productId, $or: [{ status: 'Reserved' }, { status: null }] }).session(session)) {
-    fail('This stock has since been reserved or collected. Reconcile the affected order before correcting the location.');
-  }
-  if (await Slot.exists({ _id: { $in: slots }, returnCapacityCbm: { $gt: 0 } }).session(session)) {
-    fail('This shelf has space held for a return. Resolve that return before correcting its stock.');
+  const blocked = await readBlockedShelfIds(slots, session);
+  if (slots.some(slot => blocked.has(id(slot))) ||
+    await Slot.exists({ _id: { $in: slots }, returnCapacityCbm: { $gt: 0 } }).session(session)) {
+    fail('A shelf is in use for an order or return. Resolve it before correcting this placement.');
   }
   const meta = { makeSpaceJob: job._id, attemptId: body.requestId, correction: true, correctsAttempt: receipt?.attemptId };
   if (moveLocation) {
@@ -400,7 +537,7 @@ async function correctMoveStock(job, actor, body, note, session) {
     if (!row || row.qty < body.quantity) fail('The recorded shelf no longer has this quantity. Verify later stock movements first.');
     await transferSlotStock({ source, destination: target, items: [row], quantities: new Map([[id(row), body.quantity]]),
       actor: actor._id, session, meta });
-    return { productId, quantity: body.quantity, from: location(source), to: location(target) };
+    return { productId, quantity: body.quantity, correctsAttempt: receipt.attemptId, from: location(source), to: location(target) };
   }
   const row = await SlotItem.findOne({ slot: target._id, product: productId }).session(session);
   const previous = row?.qty || 0;
@@ -477,11 +614,16 @@ export async function adminMoves(query) {
     { $lookup: { from: SlotItem.collection.name, localField: '_id', foreignField: 'slot', as: 'stock' } },
     { $match: { stock: { $not: { $elemMatch: { qty: { $gt: 0 } } } } } }, { $count: 'slots' },
   ]);
+  const [stats] = await MakeSpaceJob.aggregate([
+    { $match: { warehouse, state: { $in: terminalStates }, grouped: { $gt: 0 },
+      closedAt: { $gte: startOfDay(), $lt: dayEnd(dayKey()) } } },
+    { $group: { _id: null, grouped: { $sum: '$grouped' } } },
+  ]);
   const staleAt = Date.now() - 30 * 60 * 1000;
-  const unattended = open.filter(job => job.claimedSlots.length && +job.updatedAt < staleAt);
+  const unattended = open.filter(job => (job.claimedSlots.length || (job.phase === 'checking' && job.state === 'active')) && +job.updatedAt < staleAt);
   const reported = [...issues.map(view), ...unattended.map(job => ({ ...view(job), issue: {
     kind: 'unattended', note: 'This move still holds shelf space. Verify the last placement before releasing it.',
   } }))];
   return { enabled: makeSpaceEnabled(), open: open.filter(job => !unattended.includes(job)).map(view), issues: reported, history: history.map(view), checks,
-    workers, day, emptyNow: empty[0]?.slots || 0, slotsFreedToday };
+    workers, day, groupedToday: stats?.grouped ?? 0, emptyNow: empty[0]?.slots || 0, slotsFreedToday };
 }
