@@ -1,3 +1,5 @@
+import { fulfillmentEnabled } from './fulfillmentState.js';
+import { getDeliveryMissingFields } from './orderDelivery.js';
 import mongoose from 'mongoose';
 import Order from '../models/orderModel.js';
 import User from '../models/userModel.js';
@@ -52,6 +54,9 @@ export async function updateCourierPickup({ orderId, actor, action, plan, courie
     if (!order) throw new ReservationError('Pickup details changed. Reload before saving.');
     if (order.stockReturn?.task) throw new ReservationError('This order is paused for a return.');
     const { state, canKeepBooking } = await readCourierPickup(orderId, session);
+    if (fulfillmentEnabled() && action === 'plan') throw new ReservationError('Reload and use Edit fulfillment.');
+    if (fulfillmentEnabled() && ['book', 'keep'].includes(action) && getDeliveryMissingFields(order.deliveryDetails).length)
+      throw new ReservationError('Complete delivery details before booking.');
     if (action === 'plan') {
       if (order.status !== 'Shipping' || order.stockFinalizedAt || (order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt)) {
         throw new ReservationError('The pickup plan can be changed while the order is in preparation.');

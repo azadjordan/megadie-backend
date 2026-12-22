@@ -1,3 +1,5 @@
+import { activeBooking, fulfillmentEnabled, packingInstruction } from '../utils/fulfillmentState.js';
+import { deliveryIsOut } from '../utils/deliveryMovementState.js';
 import mongoose from "mongoose";
 import asyncHandler from "../middleware/asyncHandler.js";
 import Order from "../models/orderModel.js";
@@ -18,6 +20,7 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
   }
   const changes = {};
   const changesAssignment = Object.hasOwn(req.body || {}, "assignedTo") || Object.hasOwn(req.body || {}, "preparationMode");
+  if (changesAssignment && fulfillmentEnabled()) { res.status(409); throw new Error('Reload and use Arrange fulfillment.'); }
   const saveDefault = req.body?.saveCustomerLocation === true;
   if (Object.hasOwn(req.body || {}, "saveCustomerLocation") && typeof req.body.saveCustomerLocation !== "boolean") {
     res.status(400); throw new Error("saveCustomerLocation must be a boolean.");
@@ -38,9 +41,13 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
   }
   catch (error) { res.status(400); throw error; }
   async function save(session) {
-    const previous = await Order.findById(req.params.id).select("deliveryDetails").session(session || null).lean();
+    const previous = await Order.findById(req.params.id).select("deliveryDetails deliveryMovement status +courierBooking").session(session || null).lean();
     try { validateLocationChange(previous?.deliveryDetails, changes.deliveryDetails, req.body.confirmedMapLocation); }
     catch (error) { res.status(400); throw error; }
+    if (fulfillmentEnabled() && previous) {
+      if (deliveryIsOut(previous) && req.body.confirmedContact !== true) { res.status(409); throw new Error('Confirm the new instructions with the person carrying the order.'); }
+      if (activeBooking(previous)) changes['courierBooking.reviewRequiredAt'] = new Date();
+    }
     const order = await Order.findOneAndUpdate({
       _id: req.params.id, status: { $in: ["Processing", "Shipping"] },
       ...deliveryRevisionFilter(revision),
@@ -50,6 +57,7 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
         $and: [{ $or: [{ "deliveryMovement.departedAt": null }, { "deliveryMovement.slotsReturnedAt": { $ne: null } }] }],
       } : {}),
     }, {
+      ...(fulfillmentEnabled() ? { $push: { deliveryHistory: { action: 'destination', actor: req.user._id, actorName: req.user.name, note: 'Destination edited' } } } : {}),
       $set: changes, $inc: { deliveryRevision: 1, reservationRevision: 1 },
     }, { new: true, runValidators: true, session }).select("+reservationRevision");
     if (!order) {
@@ -68,8 +76,7 @@ export const updateOrderDelivery = asyncHandler(async (req, res) => {
     }
     return order;
   }
-  // Only the optional customer update needs a transaction; ordinary order edits stay one write.
-  const order = saveDefault ? await mongoose.connection.transaction(save) : await save();
+  const order = saveDefault || fulfillmentEnabled() ? await mongoose.connection.transaction(save) : await save();
   res.json({ success: true, message: "Delivery details saved for this order.", data: {
     pickupVersion: order.reservationRevision || 0,
     _id: order._id, customerId: order.user, preparationMode: order.preparationMode || "", assignedTo: order.assignedTo || "", resolvedDelivery: resolveOrderDelivery(order),
@@ -81,7 +88,8 @@ export const getOrderFulfillmentSheet = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
   requireId(req.params.id, res);
   const order = await Order.findById(req.params.id)
-    .select("user orderNumber orderItems.product orderItems.sku orderItems.qty status stockFinalizedAt deliveryDetails deliveryRevision assignedTo preparationMode packingSentAt deliveryMovement")
+    .select("user orderNumber orderItems.product orderItems.sku orderItems.qty status stockFinalizedAt deliveryDetails deliveryRevision assignedTo preparationMode packingSentAt deliveryMovement stockReturn packedAt manualPreparationAt pickupPlan deliveryWorker deliveryOwner +courierBooking")
+    .populate("deliveryWorker", "name isWorker").populate("deliveryOwner", "name isAdmin canDeliverAsOwner")
     .populate("user", "name phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes deliveryContactName deliveryPhoneNumber")
     .lean();
   if (!order) { res.status(404); throw new Error("Order not found."); }
@@ -90,7 +98,21 @@ export const getOrderFulfillmentSheet = asyncHandler(async (req, res) => {
   }
   if (order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt) { res.status(409); throw new Error("Goods have already been prepared for delivery. Confirm they are back in their original slots before preparing again."); }
   if (order.packingSentAt) { res.status(409); throw new Error("This order uses live packing. Share its worker link and review the saved picking progress instead of copying another packing list."); }
+  if (fulfillmentEnabled()) {
+    if (order.stockReturn?.task || !order.manualPreparationAt || order.packedAt) {
+      res.status(409); throw new Error('Select manual preparation before copying a packing list.');
+    }
+    order.assignedTo = 'Manual preparation';
+    order.preparationMode = 'prepare_only';
+  }
   const allocations = await OrderAllocation.find({ order: order._id })
     .select("product slot qty status").populate("slot", "label store").lean();
-  res.json({ success: true, data: buildFulfillmentSheet(order, allocations) });
+  const sheet = buildFulfillmentSheet(order, allocations);
+  if (fulfillmentEnabled()) {
+    sheet.manualPreparationAt = order.manualPreparationAt;
+    sheet.handoff = packingInstruction(order, null);
+    delete sheet.delivery;
+    delete sheet.customerLocation;
+  }
+  res.json({ success: true, data: sheet });
 });

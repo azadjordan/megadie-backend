@@ -26,8 +26,8 @@ import sendTransactionalEmail from "../utils/sendTransactionalEmail.js";
 /* =========================
    Helpers
    ========================= */
-function assignDeliveryOverrides(user, body, res) {
-  for (const [key, field] of [["deliveryContactName", "contactName"], ["deliveryPhoneNumber", "phoneNumber"], ["secondaryPhoneNumber", "secondaryPhoneNumber"], ["deliveryNotes", "notes"]]) {
+function assignDeliveryOverrides(user, body, res, internal = false) {
+  for (const [key, field] of [["deliveryContactName", "contactName"], ["deliveryPhoneNumber", "phoneNumber"], ["secondaryPhoneNumber", "secondaryPhoneNumber"], ...(internal ? [["deliveryNotes", "notes"]] : [])]) {
     if (!Object.hasOwn(body, key)) continue;
     try { user[key] = validateDeliveryDetails({ [field]: body[key] })[field]; }
     catch (error) { res.status(400); throw error; }
@@ -437,7 +437,7 @@ export const getUserProfile = asyncHandler(async (req, res) => {
       address: user.address,
       secondaryPhoneNumber: user.secondaryPhoneNumber,
       deliveryGoogleMapsUrl: user.deliveryGoogleMapsUrl,
-      deliveryNotes: user.deliveryNotes,
+
       deliveryContactName: user.deliveryContactName,
       deliveryPhoneNumber: user.deliveryPhoneNumber,
       isAdmin: user.isAdmin,
@@ -464,7 +464,7 @@ export const updateUserProfile = asyncHandler(async (req, res) => {
   user.phoneNumber = req.body.phoneNumber ?? user.phoneNumber;
   user.secondaryPhoneNumber =
     req.body.secondaryPhoneNumber ?? user.secondaryPhoneNumber;
-  user.deliveryNotes = req.body.deliveryNotes ?? user.deliveryNotes;
+
 
   const updatedUser = await saveCustomerProfile(user, req.body);
 
@@ -481,7 +481,7 @@ export const updateUserProfile = asyncHandler(async (req, res) => {
       address: updatedUser.address,
       secondaryPhoneNumber: updatedUser.secondaryPhoneNumber,
       deliveryGoogleMapsUrl: updatedUser.deliveryGoogleMapsUrl,
-      deliveryNotes: updatedUser.deliveryNotes,
+
       deliveryContactName: updatedUser.deliveryContactName,
       deliveryPhoneNumber: updatedUser.deliveryPhoneNumber,
       isAdmin: updatedUser.isAdmin,
@@ -701,15 +701,20 @@ export const updateUser = asyncHandler(async (req, res) => {
 
   const wasAdmin = user.isAdmin;
   const wasWorker = Boolean(user.isWorker);
-  assignDeliveryOverrides(user, req.body, res);
+  assignDeliveryOverrides(user, req.body, res, true);
   if (req.body.name != null) user.name = req.body.name;
   if (req.body.email != null) user.email = req.body.email.trim().toLowerCase();
   if (req.body.phoneNumber != null) user.phoneNumber = req.body.phoneNumber;
   if (req.body.secondaryPhoneNumber != null) {
     user.secondaryPhoneNumber = req.body.secondaryPhoneNumber;
   }
-  if (req.body.deliveryNotes != null) user.deliveryNotes = req.body.deliveryNotes;
+
   if (req.body.isAdmin != null) user.isAdmin = Boolean(req.body.isAdmin);
+  if (Object.hasOwn(req.body, "canDeliverAsOwner")) {
+    if (typeof req.body.canDeliverAsOwner !== 'boolean') { res.status(400); throw new Error('Choose whether this admin can deliver.'); }
+    user.canDeliverAsOwner = req.body.canDeliverAsOwner;
+  }
+  if (!user.isAdmin) user.canDeliverAsOwner = false;
   if (Object.hasOwn(req.body, "isWorker")) {
     if (typeof req.body.isWorker !== "boolean") { res.status(400); throw new Error("Worker access must be a boolean."); }
     user.isWorker = req.body.isWorker;
@@ -749,6 +754,7 @@ export const updateUser = asyncHandler(async (req, res) => {
         secondaryPhoneNumber: updatedUser.secondaryPhoneNumber,
         deliveryGoogleMapsUrl: updatedUser.deliveryGoogleMapsUrl,
         deliveryNotes: updatedUser.deliveryNotes,
+        canDeliverAsOwner: Boolean(updatedUser.canDeliverAsOwner),
         deliveryContactName: updatedUser.deliveryContactName,
         deliveryPhoneNumber: updatedUser.deliveryPhoneNumber,
         isAdmin: updatedUser.isAdmin,

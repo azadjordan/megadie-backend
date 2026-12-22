@@ -1,3 +1,4 @@
+import { disputedDriver, activeBooking, clearPlan, deliveryPlan, fulfillmentEnabled, prepared, releaseProblem } from './fulfillmentState.js';
 import Order from '../models/orderModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
 import SlotItem from '../models/slotItemModel.js';
@@ -16,15 +17,16 @@ import { lockSlotWrites } from './slotWriteGuard.js';
 import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
 
 const reject = (message, code = 409) => { throw new ReservationError(message, code); };
-const selection = '+reservationRevision +deliveryHistory +packingActivity';
+const selection = '+reservationRevision +deliveryHistory +packingActivity +courierBooking +courierPickupAlert';
 const deliveryOwners = new Map([['azad', 'Azad'], ['momani', 'Momani']]);
 
-export async function movementReadyReason(order, rows, session = null, snapshot = null) {
+export async function movementReadyReason(order, rows, session = null, snapshot = null, preparing = false) {
   const returnLock = stockReturnLockReason(order);
   if (returnLock) return returnLock;
   if (order.status !== 'Shipping') return 'Delivery updates require an order in preparation.';
   if (order.stockFinalizedAt || rows.some(r => r.status === 'Deducted')) return 'Stock has already been finalized. Review the order.';
-  if (order.packingSentAt && (!order.packedAt || !canMarkPacked(order, rows))) return 'The worker must finish and mark this order Packed before delivery.';
+  if (!preparing && fulfillmentEnabled() && !deliveryIsOut(order) && !prepared(order)) return 'Confirm packing before handoff.';
+  if (!preparing && (order.packingSentAt || (fulfillmentEnabled() && order.manualPreparationAt)) && (!order.packedAt || !canMarkPacked(order, rows))) return 'The worker must finish and mark this order Packed before delivery.';
   const ordered = new Map(), reserved = new Map();
   for (const item of order.orderItems) ordered.set(id(item.product), (ordered.get(id(item.product)) || 0) + item.qty);
   for (const row of rows.filter(isReserved)) {
@@ -69,14 +71,16 @@ export async function getOrderMovement(orderId) {
   return view(order);
 }
 
-export async function updateOrderMovement({ orderId, actor, body, legacy = false }) {
+export async function updateOrderMovement({ orderId, actor, body, legacy = false, existingSession }) {
+  if (legacy && fulfillmentEnabled()) reject('Reload and confirm the current delivery arrangement.');
   const action = legacy ? 'delivered' : body.action;
   const { expectedRevision } = body;
   if (!['departed', 'delivered', 'collected', 'returned', 'reshelved', 'corrected'].includes(action)) reject('Choose a valid delivery update.', 400);
   if ((!legacy || expectedRevision !== undefined) && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) reject('Reload delivery details before saving.', 400);
   const note = body.note ?? '';
   if (typeof note !== 'string' || note.trim().length > 500) reject('Keep the note within 500 characters.', 400);
-  return transaction(async session => {
+  const run = existingSession ? work => work(existingSession) : transaction;
+  return run(async session => {
     const currentActor = await User.findOneAndUpdate({ _id: actor._id, $or: [{ isAdmin: true }, { isWorker: true }] }, { $inc: { staffRevision: 1 } }, { new: true, session });
     if (!currentActor) reject('Your worker access changed. Sign in again.', 403);
     actor = currentActor;
@@ -91,7 +95,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       reject('Order changed. Reload delivery details and review before saving.');
     }
     if (!actor.isAdmin) {
-      if (!actor.isWorker || deliveryWorkerId(order) !== id(actor)) reject('This delivery is no longer assigned to you.', 403);
+      if (!actor.isWorker || deliveryWorkerId(order) !== id(actor) || (deliveryIsOut(order) && disputedDriver(order))) reject('This delivery is no longer assigned to you.', 403);
       if (legacy || !['departed', 'delivered', 'returned'].includes(action)) reject('Only admins can make this delivery change.', 403);
       if (['method', 'handler', 'deliveryCharge', 'extraFee', 'deliveredBy', 'adminToAdminNote', 'adminToClientNote'].some(key => Object.hasOwn(body, key))) reject('Workers can record delivery events only.', 400);
       if (action === 'delivered' && !deliveryIsOut(order)) reject('Record Out for delivery before confirming customer receipt.');
@@ -104,8 +108,9 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     let quoteDeleted = false;
     const current = order.deliveryMovement;
     const out = deliveryIsOut(order), held = deliveryHoldsGoods(order);
-    const driverId = deliveryWorkerId(order);
-    const driver = driverId ? (action === 'departed'
+    const driverId = fulfillmentEnabled() && out && (current?.owner || current?.worker || current?.method !== 'company')
+      ? id(current.worker) : deliveryWorkerId(order);
+    const driver = driverId ? (action === 'departed' || (fulfillmentEnabled() && !out && action === 'delivered')
       ? await User.findOneAndUpdate({ _id: driverId, isWorker: true }, { $inc: { staffRevision: 1 } }, { new: true, session }).select('name isWorker')
       : await User.findById(driverId).select('name isWorker').session(session)) : null;
     if (action === 'departed' && driverId) {
@@ -122,7 +127,25 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     if (suppliedHandler != null && (typeof suppliedHandler !== 'string' || suppliedHandler.trim().length > 120)) reject('Keep Handed to within 120 characters.', 400);
     let handler = suppliedHandler?.trim() || '';
     if (method !== undefined && !['courier', 'company', 'collection'].includes(method)) reject('Invalid delivery method.', 400);
-    if (['returned', 'reshelved', 'corrected'].includes(action) || (action === 'delivered' && out)) {
+    let owner;
+    if (fulfillmentEnabled() && !out && ['departed','delivered','collected'].includes(action)) {
+      const plan = deliveryPlan(order);
+      if (plan.owner) owner = await User.findOneAndUpdate({ _id: plan.owner, isAdmin: true, canDeliverAsOwner: true },
+        { $inc: { staffRevision: 1 } }, { new: true, session });
+      const bookNow = plan.method === 'courier' && !activeBooking(order) && body.confirmedBooking === true && actor.isAdmin;
+      const reason = releaseProblem(order, owner || driver, { courierName: bookNow || activeBooking(order) ? handler : '' });
+      if (reason) reject(reason);
+      if (method && method !== plan.method) reject('Review the current delivery method.');
+      if (action === 'delivered' && !note.trim()) reject('Explain why receipt is being recorded without departure.', 400);
+      method = plan.method;
+      if ((method === 'collection') !== (action === 'collected')) reject('Use the action for the current delivery plan.');
+      if (method === 'courier') {
+        if (!activeBooking(order)) {
+          if (!bookNow || !handler) reject('Confirm the current booking first.');
+          order.deliveryHistory.push({ action: 'courier_booked', handler, method, actor: actor._id, actorName: actor.name });
+        } else handler = order.courierBooking.courierName;
+      } else handler = method === 'collection' ? 'Customer collection' : (owner || driver).name;
+    } else if (['returned', 'reshelved', 'corrected'].includes(action) || (action === 'delivered' && out)) {
       method = current?.method || (driverId ? 'company' : undefined);
       handler = current?.handler || (method === 'company' ? driver?.name || '' : '');
       if (action === 'delivered' && ((body.method && body.method !== method) || (suppliedHandler?.trim() && suppliedHandler.trim() !== handler))) reject('Delivery responsibility changed. Review the assigned delivery person before confirming.');
@@ -168,7 +191,13 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       if (!out) reject('This order has no active delivery departure to return.');
       if (body.confirmedReturn !== true) reject('Confirm all goods are physically back in the store.', 400);
       order.deliveryMovement.returnedAt = now;
+      if (fulfillmentEnabled()) {
+        const unresolved = activeBooking(order) && order.courierBooking.toObject();
+        clearPlan(order);
+        if (unresolved) order.courierBooking = { ...unresolved, reviewRequiredAt: now };
+      }
     } else if (action === 'reshelved') {
+      if (fulfillmentEnabled()) reject('Use Return to slots to verify physical quantities.');
       if (!held || out || !current?.returnedAt) reject('Record the return to the store before returning goods to slots.');
       if (body.confirmedReturn !== true) reject('Confirm every unit is physically back in its original slot.', 400);
       if (rows.some(r => r.status === 'Deducted')) reject('Finalized stock cannot be returned through this action.');
@@ -186,10 +215,12 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       if (!legacy && (action === 'delivered' || action === 'collected') && body.confirmedReceived !== true) reject('Confirm the customer has received the complete order.', 400);
       // Manual preparation has no worker pick ledger. Record the confirmed sources
       // so shelf counts cannot treat dispatched cartons as stock still on shelves.
-      if (!order.packingSentAt) await OrderAllocation.updateMany({ order: orderId, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }, [{ $set: { pickedQty: '$qty', pickedAt: now, pickedBy: actor._id, pickProblem: false } }], { session });
-      if (action === 'departed') order.deliveryMovement = { method, handler, worker: deliveryWorkerId(order) || undefined, departedAt: now };
+      if (!fulfillmentEnabled() && !order.packingSentAt) await OrderAllocation.updateMany({ order: orderId, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }, [{ $set: { pickedQty: '$qty', pickedAt: now, pickedBy: actor._id, pickProblem: false } }], { session });
+      if (fulfillmentEnabled() && !out && method === 'courier') order.courierBooking = undefined;
+      const custody = { method, handler, worker: driverId || undefined, owner: order.deliveryOwner };
+      if (action === 'departed') order.deliveryMovement = { ...custody, departedAt: now };
       else {
-        if (!out) order.deliveryMovement = { method, handler };
+        if (!out) order.deliveryMovement = custody;
         order.status = 'Delivered'; order.deliveredAt = now; order.deliveredBy = handler;
         if (order.quote) { const removed = await Quote.deleteOne({ _id: order.quote }).session(session); quoteDeleted = removed.deletedCount > 0; order.quote = null; }
         // Preserve supported fee/note edits for callers of the original endpoint.
@@ -201,10 +232,15 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
         for (const key of ['adminToAdminNote', 'adminToClientNote']) if (Object.hasOwn(body, key)) order[key] = String(body[key] ?? '');
       }
     }
+    if (fulfillmentEnabled() && action === 'corrected' && !deliveryIsOut(order)) {
+      if (activeBooking(order)) order.courierBooking.reviewRequiredAt = now;
+      else clearPlan(order);
+      order.deliveryMovement = undefined;
+    }
     const eventAction = method === 'collection' && action === 'delivered' ? 'collected' : action;
-    order.deliveryHistory.push({ action: eventAction, method, handler, worker: deliveryWorkerId(order) || undefined, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
+    order.deliveryHistory.push({ action: eventAction, method, handler, worker: driverId || undefined, owner: owner?._id || current?.owner, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
     if (eventAction === 'delivered' && method === 'company') {
-      const sourceKey = await recordWorkerWork({ order, type: 'delivered', worker: deliveryWorkerId(order), actor,
+      const sourceKey = await recordWorkerWork({ order, type: 'delivered', worker: driverId, actor,
         event: order.deliveryHistory.at(-1), session, evidenceMode: proof?.mode });
       await saveCompletionEvidence({ order, stage: 'delivered', actor, sourceKey, completedAt: now, expectedRevision, proof, session });
     }

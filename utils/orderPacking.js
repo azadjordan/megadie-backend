@@ -1,3 +1,4 @@
+import { disputedDriver, driverDestination, fulfillmentEnabled, packingInstruction } from './fulfillmentState.js';
 import { syncCourierPickupAlert } from './courierPickup.js';
 import { pickupPlans } from './courierPickupState.js';
 import { deliveryStockLockReason } from "./deliveryMovementState.js";
@@ -56,10 +57,10 @@ async function allocationsFor(orderId, session) {
 // The optional snapshot is internal, batch-loaded input for the worker list.
 // Access and readiness checks below are shared with individual task reads.
 export async function getPackingView(orderId, actor, session = null, snapshot = null) {
-  const order = snapshot?.order || await Order.findOne({ _id: orderId, ...(actor.isAdmin ? {} : { packingWorker: actor._id, packingSentAt: { $ne: null } }) }).select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory")
+  const order = snapshot?.order || await Order.findOne({ _id: orderId, ...(actor.isAdmin ? {} : { packingWorker: actor._id, packingSentAt: { $ne: null } }) }).select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory +courierBooking")
     .populate("user", actor.isAdmin ? "name phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes deliveryContactName deliveryPhoneNumber" : "name")
     .populate("packingWorker", "name isWorker isAdmin")
-    .populate('deliveryWorker', 'name isWorker')
+    .populate('deliveryWorker', 'name isWorker').populate('deliveryOwner', 'name isAdmin canDeliverAsOwner')
     .populate("packedBy", "name").session(session).lean();
   if (!actor.isAdmin && (!order || order.status !== 'Shipping')) return getWorkerWorkOrder(orderId, actor, { session, version: order?.reservationRevision || 0, status: order?.status });
   if (!order) throw new ReservationError("Packing order is no longer available to this account.", 404);
@@ -70,7 +71,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     // workers reach this branch; the returned DTO below stays narrowly scoped.
     order.user = await User.findById(id(order.user)).select('name phoneNumber secondaryPhoneNumber deliveryContactName deliveryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes').session(session).lean() || order.user;
   }
-  if (!actor.isAdmin && order.packedAt) return packingHandoffSummary(order, actor, session, deliveryWorkerId(order) === id(actor) ? resolveOrderDelivery(order).details : null);
+  if (!actor.isAdmin && order.packedAt) return packingHandoffSummary(order, actor, session, !disputedDriver(order) && deliveryWorkerId(order) === id(actor) ? driverDestination(order, resolveOrderDelivery(order).details) : null);
   // Lean reads do not apply schema defaults to orders created before packing.
   const reports = order.packingReports || [];
   const history = order.packingActivity || [];
@@ -131,8 +132,9 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
     itemsChangedBy: itemEvents.at(-1)?.actorName || "",
     itemsChanges: (itemEvents.at(-1)?.changes || []).map(change => ({ productId: id(change.product), sku: change.sku, fromQty: change.fromQty, toQty: change.toQty, unit: change.unit || 'units' })),
     helpRequestedItems: new Set(help.map(request => id(request.product))).size,
-    preparationMode: actor.isAdmin ? order.preparationMode || '' : deliveryWorkerId(order) === id(actor) ? 'prepare_deliver' : 'prepare_only',
-    delivery: (actor.isAdmin || deliveryWorkerId(order) === id(actor)) && delivery.details ? { contactName: delivery.details.contactName, phoneNumber: delivery.details.phoneNumber, secondaryPhoneNumber: delivery.details.secondaryPhoneNumber, address: delivery.details.address, googleMapsUrl: delivery.details.googleMapsUrl, notes: delivery.details.notes } : null,
+    manual: Boolean(order.manualPreparationAt), fulfillmentEnabled: fulfillmentEnabled(), handoff: packingInstruction(order, actor),
+    preparationMode: actor.isAdmin ? order.preparationMode || '' : !disputedDriver(order) && deliveryWorkerId(order) === id(actor) ? 'prepare_deliver' : 'prepare_only',
+    delivery: (actor.isAdmin || (!disputedDriver(order) && deliveryWorkerId(order) === id(actor))) && delivery.details ? { contactName: delivery.details.contactName, phoneNumber: delivery.details.phoneNumber, secondaryPhoneNumber: delivery.details.secondaryPhoneNumber, address: delivery.details.address, googleMapsUrl: delivery.details.googleMapsUrl, notes: actor.isAdmin ? delivery.details.notes : order.driverInstructions || '' } : null,
     deliveryState: deliveryStockLockReason(order) ? (order.deliveryMovement?.returnedAt ? "returned" : order.deliveryMovement?.method === "courier" ? "courier" : "company") : null,
     summary, items: [...products.values()], problems,
     canPack: !problems.length && packingReadyToFinish(order, rows),
@@ -142,6 +144,7 @@ export async function getPackingView(orderId, actor, session = null, snapshot = 
 }
 
 export async function sendToWorker({ orderId, actor, expectedRevision, workerId, preparationMode, pickupPlan, deliveryDetails, expectedDeliveryRevision, saveCustomerLocation: saveDefault = false, expectedCustomerLocation, confirmedMapLocation }) {
+  if (fulfillmentEnabled()) throw new ReservationError('Reload and use Edit fulfillment.');
   if (typeof saveDefault !== "boolean") throw new ReservationError("saveCustomerLocation must be a boolean.", 400);
   if (!validId(workerId)) throw new ReservationError("Select a worker account.", 400);
   if (pickupPlan !== undefined && !pickupPlans.includes(pickupPlan)) throw new ReservationError('Choose a delivery plan.', 400);
@@ -200,6 +203,7 @@ export async function sendToWorker({ orderId, actor, expectedRevision, workerId,
 }
 
 export async function unassignPacking({ orderId, actor, expectedRevision, expectedDeliveryRevision, confirmedPhysicalReturn }) {
+  if (fulfillmentEnabled()) throw new ReservationError('Reload and use Edit fulfillment.');
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isSafeInteger(expectedDeliveryRevision) || expectedDeliveryRevision < 0) throw new ReservationError('Reload the worker assignment before removing it.', 400);
   if (confirmedPhysicalReturn !== true) throw new ReservationError('Confirm the worker has stopped and all goods are in their original slots.', 400);
   return transaction(async session => {

@@ -1,3 +1,4 @@
+import { clearPlan, fulfillmentEnabled } from './fulfillmentState.js';
 import mongoose from 'mongoose';
 import Order from '../models/orderModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
@@ -367,6 +368,12 @@ async function resumeOrder(task, order, actor, session) {
   order.stockReturn = undefined;
   order.packingSentAt = undefined;
   order.packingWorker = undefined;
+  if (fulfillmentEnabled()) {
+    clearPlan(order);
+    order.manualPreparationAt = undefined;
+    order.assignedTo = '';
+    order.packingHandoverAt = undefined;
+  }
   order.deliveryWorker = null;
   order.deliveryMovement = undefined;
   order.courierBooking = undefined;

@@ -1,3 +1,4 @@
+import { fulfillmentEnabled, packingInstruction } from '../utils/fulfillmentState.js';
 import { deliveryWorkerId, activeWorkerOrderFilter } from '../utils/deliveryAssignmentState.js';
 import mongoose from "mongoose";
 import asyncHandler from "../middleware/asyncHandler.js";
@@ -36,6 +37,10 @@ export const listPackingOrders = handle(async (req, res) => {
   const limit = 50;
   const filter = { status: "Shipping", packingSentAt: { $ne: null }, 'stockReturn.task': null, ...(req.user.isAdmin ? {} : { packingWorker: req.user._id, $and: [activeWorkerOrderFilter(req.user._id)] }) };
   if (req.query.view === "board") {
+    if (req.user.isAdmin && fulfillmentEnabled()) {
+      delete filter.packingSentAt;
+      filter.$or = [{ packingSentAt: { $ne: null } }, { manualPreparationAt: { $ne: null } }];
+    }
     // Each queue has its own pagination. Counts cover every assignment, so an
     // empty section never means merely "none on this page of a flat list".
     const inDelivery = { 'deliveryMovement.departedAt': { $ne: null }, 'deliveryMovement.returnedAt': null, 'deliveryMovement.slotsReturnedAt': null };
@@ -66,8 +71,9 @@ export const listPackingOrders = handle(async (req, res) => {
       const queueLimit = 12;
       const requested = Math.max(1, Math.min(10000, parseInt(req.query[`${key}Page`], 10) || 1));
       const queuePage = Math.min(requested, Math.max(1, Math.ceil(total / queueLimit)));
-      const rows = total ? await Order.find({ ...filter, ...match })
-        .select("orderNumber user assignedTo packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt +packingHelp +reservationRevision")
+      const rows = total ? await Order.find({ $and: [filter, match] })
+        .select("orderNumber user assignedTo packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt +packingHelp +reservationRevision pickupPlan deliveryOwner manualPreparationAt +courierBooking")
+        .populate('packingWorker deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner')
         .populate("user", "name").sort({ packingSentAt: 1, _id: 1 })
         .skip((queuePage - 1) * queueLimit).limit(queueLimit).lean() : [];
       return { key, rows, pagination: { page: queuePage, total, hasNext: queuePage * queueLimit < total } };
@@ -86,9 +92,10 @@ export const listPackingOrders = handle(async (req, res) => {
         orderId: String(order._id), orderNumber: order.orderNumber,
         customerName: order.user?.name || "Unknown client",
         label: buildCartonLabel(order.user?.name, order.orderNumber, String(order._id)),
-        preparationMode: preparationModeFor(order), sentAt: order.packingSentAt,
+        fulfillmentEnabled: fulfillmentEnabled(), manual: Boolean(order.manualPreparationAt),
+        handoff: packingInstruction(order,req.user), preparationMode: preparationModeFor(order), sentAt: order.packingSentAt,
         packedAt: order.packedAt || null, version: order.reservationRevision || 0,
-        canPack: packingReadyToFinish(order, byOrder.get(String(order._id)) || []),
+        canPack: !order.manualPreparationAt && packingReadyToFinish(order, byOrder.get(String(order._id)) || []),
         deliveryState: order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt ? (order.deliveryMovement.returnedAt ? 'returned' : order.deliveryMovement.method === 'courier' ? 'courier' : 'company') : null,
         summary: { ...packingSummary(order, byOrder.get(String(order._id)) || []), ...packingUnitSummary(order, byOrder.get(String(order._id)) || []) },
         helpRequestedItems: new Set(activePackingHelp(order, byOrder.get(String(order._id)) || []).map(request => String(request.product))).size,

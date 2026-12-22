@@ -1,3 +1,4 @@
+import { fulfillmentEnabled, packingInstruction } from './fulfillmentState.js';
 import mongoose from 'mongoose';
 import WorkerWork from '../models/workerWorkModel.js';
 import { WorkerEvidence } from '../models/workerEvidenceModel.js';
@@ -251,7 +252,12 @@ export async function getWorkerWorkOrder(orderId, actor, { session = null, versi
   const grouped = groupRecords(records, false, now)[0];
   if (!grouped) reject('This completed task is no longer available to your account.', 403);
   const card = await withPickedHistory(grouped, actor._id, session);
-  return { ...card, scope: 'recent-work', version: Math.max(version, card.version), status: status || 'Completed',
+  const current = fulfillmentEnabled() && records.some(row => row.active && row.type === 'packed')
+    ? await Order.findOne({ _id: orderId, status: 'Shipping', packingWorker: actor._id, packedAt: { $ne: null }, 'stockReturn.task': null })
+      .select('packingWorker packingSentAt preparationMode deliveryOwner deliveryWorker deliveryMovement pickupPlan +courierBooking')
+      .populate('packingWorker deliveryWorker','name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean() : null;
+  const handoff = current && !current.deliveryMovement?.departedAt ? packingInstruction(current, actor) : '';
+  return { ...card, ...(handoff ? { handoff } : {}), scope: 'recent-work', version: Math.max(version, card.version), status: status || 'Completed',
     worker: null, canAssign: false, canDepart: false, canDeliver: false, canReturn: false, canCorrect: false, readyReason: '',
     // Safe compatibility fields for consumers transitioning from an active task.
     delivery: null, deliveryState: records.some(row => row.active && row.type === 'delivered') ? 'delivered' : null,
@@ -265,7 +271,7 @@ export async function packingHandoffSummary(order, actor, session, delivery = nu
   const receipt = await WorkerWork.findOne({ order: order._id, type: 'packed', active: true }).session(session).lean();
   const facts = receipt || await snapshot(order, session);
   const pickedFrom = await recordedPackingSources(order, actor, session, receipt);
-  return { scope: 'packed-handoff', orderId: id(order), orderNumber: facts.orderNumber, createdAt: order.createdAt || null, customerName: facts.customerName, label: facts.label,
+  return { scope: 'packed-handoff', handoff: packingInstruction(order, actor), orderId: id(order), orderNumber: facts.orderNumber, createdAt: order.createdAt || null, customerName: facts.customerName, label: facts.label,
     version: order.reservationRevision || 0, status: order.status, packedAt: order.packedAt, delivery,
     deliveryState: order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt ? (order.deliveryMovement.returnedAt ? 'returned' : order.deliveryMovement.method) : null,
     ...readOnlyPackingFields(facts.items),

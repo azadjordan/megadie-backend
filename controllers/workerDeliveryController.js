@@ -1,3 +1,4 @@
+import { fulfillmentEnabled } from '../utils/fulfillmentState.js';
 import mongoose from 'mongoose';
 import asyncHandler from '../middleware/asyncHandler.js';
 import { ReservationError } from '../utils/orderReservations.js';
@@ -19,5 +20,10 @@ export const choices = handle(async req => ({ data: await deliveryWorkerChoices(
 export const assign = handle(async req => ({ data: await assignDeliveryWorker({ ...req.body, orderId: req.params.id, actor: req.user }) }));
 export const move = handle(async req => {
   await updateOrderMovement({ orderId: req.params.id, actor: req.user, body: req.body || {} });
+  // A successful return removes the driver. Do not turn that success into a
+  // permission error when the former driver has no packing receipt to read.
+  if (fulfillmentEnabled() && !req.user.isAdmin && req.body?.action === 'returned') {
+    return { data: { orderId: req.params.id, scope: 'returned', version: req.body.expectedRevision + 1 } };
+  }
   return { data: await getDeliveryTask(req.params.id, req.user) };
 });

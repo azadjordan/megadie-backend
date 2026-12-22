@@ -1,3 +1,4 @@
+import { packingInstruction, disputedDriver, prepared, fulfillmentEnabled, releaseProblem, driverDestination } from './fulfillmentState.js';
 import mongoose from 'mongoose';
 import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
 import Order from '../models/orderModel.js';
@@ -17,9 +18,9 @@ const reject = (message, code = 409) => { throw new ReservationError(message, co
 const workerInfo = user => user ? { id: id(user), name: user.name, enabled: Boolean(user.isWorker) } : null;
 
 async function load(orderId, actor, session = null) {
-  const order = await Order.findById(orderId).select('+reservationRevision')
+  const order = await Order.findById(orderId).select('+reservationRevision +courierBooking')
     .populate('user', 'name deliveryContactName deliveryPhoneNumber phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes')
-    .populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').session(session).lean();
+    .populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean();
   if (!order || !canReadDelivery(order, actor)) reject('This delivery is no longer available to your account.', actor.isAdmin ? 404 : 403);
   return order;
 }
@@ -52,16 +53,19 @@ export async function deliveryTaskView(order, actor, readMovementReason = async 
   const driverId = deliveryWorkerId(order);
   const driver = order.deliveryWorker === undefined && driverId ? order.packingWorker : order.deliveryWorker;
   const assigned = driverId === id(actor);
-  const canSeeDestination = actor.isAdmin || assigned;
+  const disputed = disputedDriver(order);
+  const canSeeDestination = actor.isAdmin || (assigned && !disputed);
   const out = deliveryIsOut(order), active = order.status === 'Shipping' && !order.stockFinalizedAt;
-  const canHandle = actor.isAdmin || (assigned && (!out || order.deliveryMovement?.method === 'company'));
-  const ready = Boolean(order.packedAt || (!order.packingSentAt && order.allocationStatus === 'Allocated'));
+  const canHandle = actor.isAdmin || (!disputed && assigned && (!out || order.deliveryMovement?.method === 'company'));
+  const ready = fulfillmentEnabled() ? prepared(order) : Boolean(order.packedAt || (!order.packingSentAt && order.allocationStatus === 'Allocated'));
   const destination = resolveOrderDelivery(order).details;
-  const details = canSeeDestination ? destination : null;
+  const details = actor.isAdmin ? destination : canSeeDestination ? driverDestination(order, destination) : null;
   let readyReason = '';
   if (active && out && assigned && !canHandle) readyReason = 'This delivery is being handled outside the worker delivery flow. Ask an admin for updates.';
   if (active && !out) {
-    if (!ready) readyReason = 'Waiting for packing.';
+    if (fulfillmentEnabled() && !ready && !disputed) readyReason = 'Waiting for packing.';
+    else if (fulfillmentEnabled() && driverId) readyReason = releaseProblem(order, driver) || await readMovementReason();
+    else if (!ready) readyReason = 'Waiting for packing.';
     else if (!driverId) readyReason = actor.isAdmin ? await readMovementReason() : 'Waiting for delivery assignment.';
     else if (!driver?.isWorker) readyReason = actor.isAdmin ? 'Delivery worker access is disabled. Assign another worker.' : 'Delivery worker access is disabled. Ask an admin to assign another worker.';
     else if (deliveryLocationReason(destination)) readyReason = deliveryLocationReason(destination);
@@ -73,15 +77,16 @@ export async function deliveryTaskView(order, actor, readMovementReason = async 
     status: order.status, packedAt: order.packedAt || null, deliveredAt: order.deliveredAt || null,
     deliveryState: order.status === 'Delivered' ? 'delivered' : order.status === 'Cancelled' ? 'cancelled' : out ? 'out' : order.deliveryMovement?.returnedAt && !order.deliveryMovement?.slotsReturnedAt ? 'returned' : ready ? 'ready' : 'waiting',
     worker: workerInfo(driver), delivery: details,
+    ...(actor.isAdmin && fulfillmentEnabled() ? { handoff: packingInstruction(order,actor) } : {}),
     canAssign: Boolean(actor.isAdmin && active),
     // This endpoint handles assigned-worker delivery. Other admin methods are
     // selected in the order movement dialog, where no worker is required.
-    canDepart: active && !out && Boolean(driverId) && !readyReason && (actor.isAdmin || assigned),
+    canDepart: active && !out && !disputed && Boolean(driverId) && !readyReason && (actor.isAdmin || assigned),
     canDeliver: active && out && canHandle,
     workerEvidenceEnabled: !actor.isAdmin && workerEvidenceEnabled(),
     canReturn: active && out && canHandle,
     canCorrect: Boolean(actor.isAdmin && !order.stockFinalizedAt && (out || order.status === 'Delivered')),
-    readyReason: canSeeDestination || !driverId ? readyReason : '',
+    readyReason: disputed && !actor.isAdmin ? 'Ask an admin to review delivery.' : canSeeDestination || !driverId ? readyReason : '',
     manualPreparation: !order.packingSentAt,
     items: canSeeDestination ? order.orderItems.map(item => ({ sku: item.sku, name: item.productName || '', qty: item.qty })) : [],
   };
@@ -111,6 +116,7 @@ export async function deliveryWorkerChoices(orderId, actor) {
 
 export async function assignDeliveryWorker({ orderId, actor, workerId, expectedRevision, confirmedHandover }) {
   if (!actor?.isAdmin) reject('Only admins can manage delivery assignments.', 403);
+  if (fulfillmentEnabled()) reject('Reload and use Edit fulfillment.');
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) reject('Reload delivery details before assigning.', 400);
   if (workerId !== null && (typeof workerId !== 'string' || !mongoose.isValidObjectId(workerId))) reject('Choose an enabled worker account.', 400);
   await transaction(async session => {

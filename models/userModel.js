@@ -62,6 +62,7 @@ const userSchema = new mongoose.Schema(
     },
     password: { type: String, required: true },
     isAdmin: { type: Boolean, required: true, default: false },
+    canDeliverAsOwner: { type: Boolean, default: false },
     isWorker: { type: Boolean, default: false },
     staffRevision: { type: Number, default: 0, select: false },
     phoneNumber: {

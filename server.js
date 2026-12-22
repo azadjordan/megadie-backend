@@ -1,5 +1,5 @@
+import './config/loadEnvironment.js';
 import express from "express";
-import dotenv from "dotenv";
 import cors from "cors";
 import { trustedOrigins } from "./config/trustedOrigins.js";
 import cookieParser from "cookie-parser";
@@ -7,14 +7,6 @@ import path from "path";
 
 // ✅ Use import.meta.url to get the directory in ES modules
 const __dirname = path.dirname(new URL(import.meta.url).pathname);
-
-// ✅ Load correct .env file based on NODE_ENV
-const envFile =
-  process.env.NODE_ENV === "production"
-    ? ".env.production"
-    : ".env.development";
-dotenv.config();
-dotenv.config({ path: envFile, override: true });
 
 // ✅ Import routes and middlewares
 import connectDB from "./config/db.js";

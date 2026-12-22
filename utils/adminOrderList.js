@@ -1,8 +1,9 @@
+import { fulfillmentEnabled } from './fulfillmentState.js';
 import { adminDeliveryActionExpression, courierPickupStateExpression, pickupWorkStates } from './courierPickupState.js';
 import { returnOnHoldExpression } from './stockReturnState.js';
 
 // Read-only list facts. This pipeline also drives shortcut counts before pagination.
-export const ADMIN_LIST_WORK = ['needsAdmin', 'preparation', 'toInvoice', 'courierPickup', 'toDeliver', 'toFinalize', 'returns'];
+export const ADMIN_LIST_WORK = ['needsAdmin', 'preparation', 'toInvoice', 'courierPickup', 'toDeliver', 'toFinalize', 'returns', 'deliveryAttention'];
 const value = (field, fallback = null) => ({ $ifNull: [field, fallback] });
 const exists = field => ({ $ne: [value(field), null] });
 const shipping = { $eq: ['$status', 'Shipping'] };
@@ -19,6 +20,12 @@ const held = and(departed, not(exists('$deliveryMovement.slotsReturnedAt')));
 const out = and(held, not(exists('$deliveryMovement.returnedAt')));
 
 export const adminListWorkExpression = work => {
+  if (fulfillmentEnabled()) {
+    if (work === 'courierPickup') return { $in: ['$courierPickupState', ['needs_pickup', 'review_booking']] };
+    if (work === 'deliveryAttention') return '$deliveryBlocked';
+    if (work === 'toDeliver') return and(shipping, not(returnOnHoldExpression), not(finalized),
+      { $or: [out, and(packed, allocated, not('$deliveryBlocked'), { $in: ['$courierPickupState', ['', 'booked']] })] });
+  } else if (work === 'deliveryAttention') return { $literal: false };
   if (work === 'courierPickup') return { $in: ['$courierPickupState', pickupWorkStates] };
   if (work === 'returns') return and(shipping, returnOnHoldExpression);
   if (work === 'needsAdmin') return { $gt: ['$helpRequestedItems', 0] };
@@ -29,10 +36,25 @@ export const adminListWorkExpression = work => {
   return { $eq: ['$listAction', { toInvoice: 'create-invoice', toFinalize: 'finalize-stock' }[work]] };
 };
 
-export function adminOrderListPipeline(filter = {}) {
+// Compare IDs in the aggregation so filtering and counting happen before pagination.
+function deliveryBlocked(staff) {
+  const driver = { $cond: [and({ $eq: [{ $type: '$deliveryWorker' }, 'missing'] }, published,
+    { $eq: ['$preparationMode', 'prepare_deliver'] }), '$packingWorker', value('$deliveryWorker')] };
+  const owner = value('$deliveryOwner');
+  const company = and({ $in: [value('$pickupPlan'), ['company', null]] }, { $or: [
+    and({ $eq: [owner, null] }, { $in: [driver, staff.filter(s => s.isWorker).map(s => s._id)] },
+      { $or: ['$deliveryDetails.address', '$deliveryDetails.googleMapsUrl'].map(field => ({ $ne: [{ $trim: { input: value(field, '') } }, ''] })) }),
+    and({ $eq: [driver, null] }, { $in: [owner, staff.filter(s => s.isAdmin && s.canDeliverAsOwner).map(s => s._id)] }),
+  ] });
+  const external = and({ $eq: [owner, null] }, { $eq: [driver, null] }, { $in: ['$pickupPlan', ['courier','collection']] });
+  return and(shipping, not(returnOnHoldExpression), not(finalized), not(out), { $or: [packed, held] },
+    not(and(packed, allocated, { $or: [published, exists('$manualPreparationAt')] }, { $or: [company, external] })));
+}
+
+export function adminOrderListPipeline(filter = {}, staff = []) {
   return [
     { $match: filter },
-    { $project: { _id: 1, createdAt: 1, status: 1, stockReturn: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
+    { $project: { deliveryBlocked: fulfillmentEnabled() ? deliveryBlocked(staff) : { $literal: false }, _id: 1, createdAt: 1, status: 1, stockReturn: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
     { $set: { deliveryAction: adminDeliveryActionExpression } },
     { $set: { _listHelpProducts: { $cond: [and(shipping, published, not(finalized), not(returnOnHoldExpression)), { $setUnion: [
       { $map: { input: { $filter: { input: value('$packingHelp', []), as: 'request', cond: { $eq: [value('$$request.resolvedAt'), null] } } }, as: 'request', in: '$$request.product' } }, [],

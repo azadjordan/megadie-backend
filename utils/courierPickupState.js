@@ -1,3 +1,4 @@
+import { fulfillmentEnabled } from './fulfillmentState.js';
 import { returnOnHoldExpression } from './stockReturnState.js';
 
 const exists = field => ({ $ne: [{ $ifNull: [field, null] }, null] });
@@ -15,11 +16,13 @@ const hasDriver = { $or: [
 
 const awaitingDeparture = { $or: [
   absent('$deliveryMovement.departedAt'), exists('$deliveryMovement.slotsReturnedAt'),
+  ...(fulfillmentEnabled() ? [exists('$deliveryMovement.returnedAt')] : []),
 ] };
 
 const ready = { $and: [
   { $eq: ['$status', 'Shipping'] }, { $eq: ['$allocationStatus', 'Allocated'] },
-  exists('$packingSentAt'), exists('$packedAt'), absent('$stockFinalizedAt'),
+  ...(fulfillmentEnabled() ? [{ $or: [exists('$packingSentAt'), exists('$manualPreparationAt')] }, absent('$deliveryOwner')] : [exists('$packingSentAt')]),
+  exists('$packedAt'), absent('$stockFinalizedAt'),
   awaitingDeparture, { $not: [hasDriver] },
 ] };
 
@@ -37,12 +40,15 @@ export const canKeepCourierBookingExpression = { $and: [ready, planned, booked] 
 // A returned carton uses the existing redelivery flow. A carton that was
 // reshelved and packed again can start a new courier pickup.
 export const courierPickupStateExpression = { $switch: { branches: [
+  ...(fulfillmentEnabled() ? [
+    { case: { $and: [booked, { $or: [{ $not: [awaitingDeparture] }, { $ne: ['$status','Shipping'] }, returnOnHoldExpression] }] }, then: 'review_booking' },
+  ] : []),
   { case: returnOnHoldExpression, then: '' },
   { case: { $and: [booked, awaitingDeparture, { $ne: ['$status', 'Delivered'] }] }, then: {
     $cond: [{ $and: [canKeepCourierBookingExpression, absent('$courierBooking.reviewRequiredAt')] }, 'booked', 'review_booking'],
   } },
   { case: { $and: [ready, planned] }, then: 'needs_pickup' },
-  { case: { $and: [ready, absent('$pickupPlan')] }, then: 'review_plan' },
+  ...(!fulfillmentEnabled() ? [{ case: { $and: [ready, absent('$pickupPlan')] }, then: 'review_plan' }] : []),
 ], default: '' } };
 
 const shipping = { $eq: ['$status', 'Shipping'] };

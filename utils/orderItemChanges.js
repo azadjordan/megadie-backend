@@ -1,3 +1,4 @@
+import { activeBooking, clearPlan, fulfillmentEnabled } from './fulfillmentState.js';
 import { deliveryStockLockReason } from "./deliveryMovementState.js";
 import crypto from "node:crypto";
 import mongoose from "mongoose";
@@ -20,7 +21,7 @@ const assertRevision = revision => { if (!Number.isSafeInteger(revision) || revi
 const snapshot = items => items.map(item => ({ product: id(item.product), sku: item.sku, productName: item.productName || "", qty: item.qty, unitPrice: item.unitPrice, lineTotal: item.qty * item.unitPrice }));
 
 async function load(orderId, session) {
-  const order = await Order.findById(orderId).select("+reservationRevision +packingReports +packingActivity +itemChanges").session(session);
+  const order = await Order.findById(orderId).select("+reservationRevision +packingReports +packingActivity +itemChanges +courierBooking").session(session);
   if (!order) throw reject("Order not found.", 404);
   return order;
 }
@@ -149,6 +150,11 @@ export async function saveOrderItems({ orderId, actor, expectedRevision, items, 
     order.packingActivity ||= [];
     order.packingActivity.push({ action: "ORDER_ITEMS_CHANGED", actor: current._id, actorName: current.name, note: plan.cancelOrder ? "Order cancelled after removing all items." : "Order items updated. Review the revised items and quantities.", changes: plan.workerChanges, at: new Date() });
     if (plan.cancelOrder) {
+      if (fulfillmentEnabled()) {
+        if (activeBooking(order)) throw reject('Resolve the courier booking before cancelling.', 409);
+        clearPlan(order);
+        order.manualPreparationAt = undefined;
+      }
       // Preserve the original item list on the cancelled order for its history.
       await OrderAllocation.deleteMany({ order: order._id }).session(session);
       order.status = "Cancelled"; order.packingSentAt = undefined; order.packingWorker = undefined; order.packedAt = undefined; order.packedBy = undefined;

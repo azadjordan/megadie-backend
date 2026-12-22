@@ -1,3 +1,6 @@
+import { readFulfillment, saveFulfillment } from '../utils/fulfillment.js';
+import { ReservationError } from '../utils/slotWriteGuard.js';
+import mongoose from 'mongoose';
 import { saveCourierPickup } from '../controllers/courierPickupController.js';
 import { readOrderMovement, saveOrderMovement, deliverOrder } from "../controllers/orderMovementController.js";
 // routes/orderRoutes.js
@@ -54,6 +57,19 @@ router.put("/:id/items", protect, admin, requireTrustedOrigin, applyOrderItemCha
 router.get("/:id/fulfillment-sheet", protect, admin, getOrderFulfillmentSheet);
 router.put("/:id/delivery-details", protect, admin, updateOrderDelivery);
 router.put('/:id/courier-pickup', protect, admin, requireTrustedOrigin, saveCourierPickup);
+
+const fulfillment = operation => async (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: 'Invalid order.' });
+  try {
+    res.json({ data: await operation(req.params.id, req.user, req.body || {}) });
+  } catch (error) {
+    if (error instanceof ReservationError) return res.status(error.statusCode).json({ message: error.message });
+    next(error);
+  }
+};
+router.get('/:id/fulfillment', protect, admin, fulfillment(readFulfillment));
+router.put('/:id/fulfillment', protect, admin, requireTrustedOrigin, fulfillment(saveFulfillment));
 
 // Order allocations (admin)
 router.get("/:id/allocations", protect, admin, getOrderAllocations);

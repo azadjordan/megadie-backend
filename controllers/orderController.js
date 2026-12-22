@@ -1,3 +1,5 @@
+import { fulfillmentStaff } from '../utils/fulfillment.js';
+import { activeBooking, adminPlan, clearPlan, fulfillmentEnabled } from '../utils/fulfillmentState.js';
 import { deliveryHoldsGoods, deliveryIsOut, deliveryStockLockReason } from "../utils/deliveryMovementState.js";
 import { stockReturnLockReason } from '../utils/stockReturnState.js';
 import mongoose from "mongoose";
@@ -169,32 +171,24 @@ const buildOrderWorkFilter = async (work) => {
 };
 
 // Remove all pricing fields for client/owner responses
+function publicDestination(details) {
+  if (!details) return null;
+  const { contactName, phoneNumber, secondaryPhoneNumber, address, googleMapsUrl } = details;
+  return { contactName, phoneNumber, secondaryPhoneNumber, address, googleMapsUrl };
+}
+
 const sanitizeOrderForClient = (order) => {
   if (!order) return order;
 
   // If it's a mongoose doc, convert safely; if it's already lean, keep as-is
   const o = typeof order.toObject === "function" ? order.toObject() : order;
 
-  // Strip top-level pricing
-  delete o.totalPrice;
-  delete o.stockReturn;
-  delete o.deliveryCharge;
-  delete o.extraFee;
-  delete o.assignedTo;
-  delete o.preparationMode;
-  for (const key of ["pickupPlan", "courierBooking", "courierPickupAlert", "deliveryWorker", "deliveryMovement", "deliveryHistory", "packingWorker", "packingSentAt", "packingHandoverAt", "packedAt", "packedBy", "packingSummary", "packingReports", "packingReportsRevision", "stockChecksPending", "helpRequestedItems", "listAction", "listReviewReason", "invoiceLinkMissing", "packingHelp", "packingActivity", "itemChanges"]) delete o[key];
-
-  // Strip item pricing
-  if (Array.isArray(o.orderItems)) {
-    o.orderItems = o.orderItems.map((it) => {
-      const item = { ...(it || {}) };
-      delete item.unitPrice;
-      delete item.lineTotal;
-      return item;
-    });
-  }
-
-  return o;
+  const pick = (value, keys) => Object.fromEntries(keys.filter(k => value?.[k] !== undefined).map(k => [k, value[k]]));
+  const result = pick(o, ['_id','id','orderNumber','status','createdAt','updatedAt','invoice','quote','deliveredAt','clientToAdminNote','adminToClientNote']);
+  result.user = o.user?.name ? pick(o.user, ['_id','name']) : o.user?._id || o.user;
+  result.orderItems = (o.orderItems || []).map(row => pick(row, ['product','sku','productName','qty']));
+  if (o.deliveryDetails) result.deliveryDetails = publicDestination(o.deliveryDetails);
+  return result;
 };
 
 const resolveId = (value) => {
@@ -251,7 +245,7 @@ const formatProductLabel = (product) => {
 
 const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) => {
   const orderQuery = Order.findById(orderId).select(
-    "_id orderNumber status invoice quote stockFinalizedAt packingSentAt deliveryMovement stockReturn orderItems.product orderItems.qty +reservationRevision"
+    "_id orderNumber status invoice quote stockFinalizedAt packingSentAt deliveryMovement stockReturn orderItems.product orderItems.qty +reservationRevision +courierBooking"
   );
   if (session) orderQuery.session(session);
   const order = await orderQuery.lean();
@@ -362,6 +356,7 @@ const buildOrderDeletePreviewPayload = async (orderId, { session = null } = {}) 
   }
 
   const blockers = [];
+  if (fulfillmentEnabled() && activeBooking(order)) blockers.push('Resolve the active courier booking before deleting.');
   if (deductedRows.some(row => slotHeld(row.slot))) blockers.push("An original shelf is being checked or reorganized. Finish the inventory task before returning or restoring stock.");
   const returnLock = stockReturnLockReason(order, { closing: true });
   if (returnLock) blockers.push(returnLock);
@@ -818,6 +813,7 @@ export const deleteOrder = asyncHandler(async (req, res) => {
    ========================= */
 export const getOrderById = asyncHandler(async (req, res) => {
   const order = await Order.findById(req.params.id)
+    .select('+reservationRevision')
     .populate("user", ORDER_USER_DELIVERY_SELECT)
     .populate("quote", "quoteNumber")
     .populate("invoice", "invoiceNumber")
@@ -839,15 +835,21 @@ export const getOrderById = asyncHandler(async (req, res) => {
   // Admin sees full order (unchanged). Owner sees sanitized order (no pricing).
   const payload = isAdmin ? order.toObject() : sanitizeOrderForClient(order);
   payload.resolvedDelivery = resolveOrderDelivery(order);
+  if (!isAdmin) payload.resolvedDelivery.details = publicDestination(payload.resolvedDelivery.details);
   if (isAdmin) {
     const [stockChecks, courierPickup, workerWork] = await Promise.all([
       packingStockCheckCounts([order._id]),
       readCourierPickup(order._id),
       WorkerWork.exists({ order: order._id }),
     ]);
+    if (fulfillmentEnabled() && (order.reservationRevision || 0) !== courierPickup?.version) {
+      res.status(409); throw new Error('Order changed. Reload the latest fulfillment details.');
+    }
+    delete payload.reservationRevision;
     payload.stockChecksPending = stockChecks.get(String(order._id)) || 0;
     payload.customerLocation = getCustomerLocation(order.user);
     payload.courierPickup = courierPickup;
+    payload.fulfillment = adminPlan(payload, await fulfillmentStaff(), courierPickup);
     payload.hasWorkerWork = Boolean(workerWork);
   }
 
@@ -918,14 +920,14 @@ export const getOrdersWorkSummary = asyncHandler(async (_req, res) => {
   );
 
   const [summary] = await Order.aggregate([
-    ...adminOrderListPipeline(),
+    ...adminOrderListPipeline({}, await fulfillmentStaff()),
     { $group: { _id: null, all: { $sum: 1 }, ...Object.fromEntries(ADMIN_LIST_WORK.map(key => [key, { $sum: { $cond: [adminListWorkExpression(key), 1, 0] } }])) } },
   ]);
   const { _id, ...counts } = summary || { all: 0, ...Object.fromEntries(ADMIN_LIST_WORK.map(key => [key, 0])) };
   res.status(200).json({
     success: true,
     message: "Order work summary retrieved successfully.",
-    data: { ...Object.fromEntries(entries), ...counts },
+    data: { ...Object.fromEntries(entries), ...counts, ...(fulfillmentEnabled() ? { readyToDeliver: counts.toDeliver, fulfillmentEnabled: true } : {}) },
   });
 });
 
@@ -1021,14 +1023,16 @@ export const getOrders = asyncHandler(async (req, res) => {
       );
     }
 
-    if (!ADMIN_LIST_WORK.includes(work)) addFilterCondition(filter, await buildOrderWorkFilter(work));
+    if (!(fulfillmentEnabled() && work === 'readyToDeliver') && !ADMIN_LIST_WORK.includes(work)) addFilterCondition(filter, await buildOrderWorkFilter(work));
   }
 
   const sort = work === 'courierPickup' ? { packedAt: 1, createdAt: 1, _id: 1 } : { createdAt: -1, _id: -1 };
 
+  const staff = await fulfillmentStaff();
   const [result] = await Order.aggregate([
-    ...adminOrderListPipeline(filter),
-    ...(ADMIN_LIST_WORK.includes(work) ? [{ $match: { $expr: adminListWorkExpression(work) } }] : []),
+    ...adminOrderListPipeline(filter, staff),
+    ...(fulfillmentEnabled() && work === 'readyToDeliver' ? [{ $match: { $expr: adminListWorkExpression('toDeliver') } }] :
+      ADMIN_LIST_WORK.includes(work) ? [{ $match: { $expr: adminListWorkExpression(work) } }] : []),
     { $facet: {
       count: [{ $count: 'total' }],
       page: [{ $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _id: 1, helpRequestedItems: 1, listAction: 1, listReviewReason: 1, invoiceLinkMissing: 1, courierPickupState: 1, courierBooking: 1, deliveryAction: 1 } }],
@@ -1059,7 +1063,7 @@ export const getOrders = asyncHandler(async (req, res) => {
       const row = facts.get(id);
       const packedByWorker = order.packedAt && order.packingSentAt && order.packedBy && String(order.packedBy) === String(order.packingWorker);
       const packingEvidenceMode = packingProof.get(id) || (packedByWorker ? 'none' : undefined);
-      return { ...order, ...row, stockChecksPending: stockCheckCounts.get(id) || 0,
+      return { ...order, ...row, fulfillment: adminPlan(order, staff, { state: row?.courierPickupState, booking: row?.courierBooking }), stockChecksPending: stockCheckCounts.get(id) || 0,
         hasWorkerWork: workerWorkOrderIds.has(id), ...(packingEvidenceMode && { packingEvidenceMode }),
         ...(row?.courierPickupState === 'needs_pickup' ? { pickupMissingDetails: resolveOrderDelivery(order).missingFields.length > 0 } : {}),
       };
@@ -1215,7 +1219,8 @@ export const cancelOrderAndCleanup = asyncHandler(async (req, res) => {
 
   try {
     await session.withTransaction(async () => {
-      const order = await Order.findOneAndUpdate({ _id: orderId }, { $inc: { reservationRevision: 1 } }, { new: true, session });
+      const order = await Order.findOneAndUpdate({ _id: orderId }, { $inc: { reservationRevision: 1 } }, { new: true, session }).select('+courierBooking');
+      if (fulfillmentEnabled() && order && activeBooking(order)) { res.status(409); throw new Error('Resolve the courier booking before cancelling.'); }
       if (!order) {
         res.status(404);
         throw new Error("Order not found.");
@@ -1293,6 +1298,7 @@ export const cancelOrderAndCleanup = asyncHandler(async (req, res) => {
       }).session(session);
       summary.allocationsDeleted = deleteResult?.deletedCount || 0;
 
+      if (fulfillmentEnabled()) { clearPlan(order); order.manualPreparationAt = undefined; }
       order.status = "Cancelled";
       order.packingSentAt = undefined; order.packingWorker = undefined; order.packedAt = undefined; order.packedBy = undefined;
       order.packingSummary = { totalItems: order.packingSummary?.totalItems || 0, collectedItems: 0, needsHelp: false };
@@ -1320,13 +1326,13 @@ export const cancelOrderAndCleanup = asyncHandler(async (req, res) => {
    Update allowed top-level fields; orderItems are immutable
    ========================= */
 export const updateOrder = asyncHandler(async (req, res) => {
-  const order = await Order.findById(req.params.id).select("+reservationRevision");
+  const order = await Order.findById(req.params.id).select("+reservationRevision +courierBooking");
   if (!order) {
     res.status(404);
     throw new Error("Order not found.");
   }
 
-  if (Object.hasOwn(req.body, "deliveryWorker") || Object.hasOwn(req.body, "deliveryDetails") || Object.hasOwn(req.body, "deliveryRevision") || Object.hasOwn(req.body, "assignedTo") || Object.hasOwn(req.body, "preparationMode")) {
+  if (['pickupPlan','deliveryOwner','manualPreparationAt','driverInstructions','courierBooking'].some(key => Object.hasOwn(req.body, key)) || Object.hasOwn(req.body, "deliveryWorker") || Object.hasOwn(req.body, "deliveryDetails") || Object.hasOwn(req.body, "deliveryRevision") || Object.hasOwn(req.body, "assignedTo") || Object.hasOwn(req.body, "preparationMode")) {
     res.status(400); throw new Error("Use the order delivery-details endpoint to edit its destination or assignment.");
   }
 
@@ -1476,7 +1482,15 @@ export const updateOrder = asyncHandler(async (req, res) => {
 
   if (prevStatus !== nextStatus) {
     changes.status = { from: prevStatus, to: nextStatus };
-    if (prevStatus === 'Cancelled' && nextStatus === 'Processing') order.stockReturn = undefined;
+    if (prevStatus === 'Cancelled' && nextStatus === 'Processing') {
+      order.stockReturn = undefined;
+      if (fulfillmentEnabled()) {
+        if (activeBooking(order)) { res.status(409); throw new Error('Resolve the old booking first.'); }
+        clearPlan(order);
+        order.deliveryMovement = order.manualPreparationAt = undefined;
+        order.assignedTo = '';
+      }
+    }
   }
 
   if (order.isModified("user")) {
@@ -1487,6 +1501,10 @@ export const updateOrder = asyncHandler(async (req, res) => {
     if (!customer) { res.status(404); throw new Error("Customer not found."); }
     const revision = order.deliveryRevision || 0;
     order.$where = { status: prevStatus, ...deliveryRevisionFilter(revision), invoice: null };
+    if (fulfillmentEnabled()) {
+      if (activeBooking(order) || order.packedAt) { res.status(409); throw new Error('Resolve preparation and courier booking before changing client.'); }
+      clearPlan(order);
+    }
     order.deliveryDetails = getCustomerDeliveryDefaults(customer);
     order.deliveryRevision = revision + 1;
     changes.deliveryDetails = { resetToCustomerDefault: true };

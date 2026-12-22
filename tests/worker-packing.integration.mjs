@@ -196,7 +196,8 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     await Order.updateOne({ _id: f.order._id }, { $set: { deliveryDetails: recipient } });
     expectOK(await assign(f, { deliveryDetails: { address: 'Updated destination', googleMapsUrl: '', notes: 'Updated notes' } }));
     const own = await view(f, worker);
-    assert.deepEqual(own.delivery, { ...recipient, address: 'Updated destination', notes: 'Updated notes' });
+    assert.deepEqual(own.delivery, { ...recipient, address: 'Updated destination', notes: '' });
+    assert.equal((await view(f)).deliveryDetails.notes, 'Updated notes');
     for (const secret of ['email', 'unitPrice', 'totalPrice', 'customerLocation', 'deliveryDetails', 'activity', 'reports']) assert.equal(Object.hasOwn(own, secret), false, secret);
     assert.equal((await api(`/packing/orders/${f.order._id}`, { actor: other })).status, 403);
     assert.equal((await api(`/packing/orders/${f.order._id}`, { actor: customer })).status, 403);
@@ -215,7 +216,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     assert.equal((await view(f, other)).delivery, null, 'Packing changes must preserve the separate delivery assignment');
     const delivery = (await api(`/packing/deliveries/${f.order._id}`)).body.data;
     expectOK(await api(`/packing/deliveries/${f.order._id}/assignment`, { method: 'POST', body: { workerId: String(other._id), expectedRevision: delivery.version } }));
-    assert.deepEqual((await view(f, other)).delivery, recipient);
+    assert.deepEqual((await view(f, other)).delivery, { ...recipient, notes: '' });
     assert.equal((await OrderAllocation.findById(f.allocationId)).pickedQty, 3);
     assert.equal((await api(`/packing/orders/${f.order._id}`, { actor: worker })).status, 403);
   });
