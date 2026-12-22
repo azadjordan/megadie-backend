@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 
 const { ObjectId } = mongoose.Schema.Types;
-const stage = { type: String, enum: ['packed', 'delivered'], required: true };
+const stage = { type: String, enum: ['packed', 'delivered', 'pickup'], required: true };
 
 const evidenceSchema = new mongoose.Schema({
   order: { type: ObjectId, required: true },
@@ -13,6 +13,10 @@ const evidenceSchema = new mongoose.Schema({
   mode: { type: String, enum: ['photos', 'unavailable'], required: true },
   note: { type: String, maxlength: 500 },
   photos: [{ type: ObjectId }],
+  // Ordered with photos. Legacy records have no categories.
+  categories: { type: [String], default: undefined },
+  missing: { products: String, carton: String },
+  packingSource: String,
   completedAt: { type: Date, required: true },
   expiresAt: { type: Date, required: true },
 });

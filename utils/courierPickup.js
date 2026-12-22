@@ -61,6 +61,7 @@ export async function updateCourierPickup({ orderId, actor, action, plan, courie
       if (order.status !== 'Shipping' || order.stockFinalizedAt || (order.deliveryMovement?.departedAt && !order.deliveryMovement?.slotsReturnedAt)) {
         throw new ReservationError('The pickup plan can be changed while the order is in preparation.');
       }
+      if (order.pickupPlan !== plan) order.pickupLocationPhoto = null;
       order.pickupPlan = plan;
     } else if (action === 'book') {
       if (state !== 'needs_pickup') throw new ReservationError('This order is no longer waiting for a courier booking.');

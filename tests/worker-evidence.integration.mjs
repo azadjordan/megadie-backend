@@ -97,7 +97,7 @@ test('photo evidence stays with the worker completion and expires independently'
       user: customer._id, status: 'Shipping', orderItems: [{ product, qty: 3, sku: 'TEST-' + product, unitPrice: 10 }], totalPrice: 30,
       allocationStatus: 'Allocated', packingWorker: packer._id, packingSentAt: batchDate, preparationMode: 'prepare_only',
       deliveryWorker: courier ? null : driver._id, pickupPlan: courier ? 'courier' : 'company',
-      deliveryDetails: { address: 'Warehouse entrance test' },
+      deliveryDetails: { contactName: 'Test Customer', phoneNumber: '0500000000', address: 'Warehouse entrance test' },
     });
     await OrderAllocation.create({ order: order._id, product, slot: slot._id, by: admin._id, qty: 3, pickedQty: 3 });
     return order;
@@ -160,7 +160,13 @@ test('photo evidence stays with the worker completion and expires independently'
   storageFailure = false;
   const { photoId } = ok(await upload(picture), 201);
   assert.equal((await api('/packing/evidence/photos/' + photoId)).status, 404);
-  const packedBody = { expectedRevision: 0, evidence: { attemptId: packingAttempt, mode: 'photos', note: 'Two cartons.', photos: [photoId] } };
+  const cartonId = ok(await upload(picture), 201).photoId;
+  const packedBody = { expectedRevision: 0, evidence: { attemptId: packingAttempt, mode: 'photos', note: 'Two cartons.',
+    photos: [photoId, cartonId], categories: ['products','carton'] } };
+  for (const categories of [undefined, ['products'], ['products','delivery'], ['carton','carton']]) {
+    const body = { ...packedBody, evidence: { ...packedBody.evidence, categories } };
+    assert.equal((await api('/packing/orders/' + order.id + '/packed', { actor: packer, method: 'POST', body })).status, 400);
+  }
   ok(await api('/packing/orders/' + order.id + '/packed', { actor: packer, method: 'POST', body: packedBody }));
   assert.equal(ok(await api('/orders/' + order.id)).hasWorkerWork, true);
   const listedOrder = await listRow(order);
@@ -193,7 +199,9 @@ test('photo evidence stays with the worker completion and expires independently'
   assert.deepEqual(history.events.map(event => [event.stage, event.worker, event.evidence.mode]), [
     ['delivered', driver.name, 'unavailable'], ['packed', packer.name, 'photos'],
   ]);
-  assert.deepEqual(history.events[1].evidence.photos, [photoId]);
+  assert.deepEqual(history.events[1].evidence.photos, [photoId, cartonId]);
+  assert.deepEqual(history.events[1].evidence.categories, ['products', 'carton']);
+  assert.deepEqual(history.shareable, []);
 
   let current = ok(await api('/orders/' + order.id + '/movement'));
   current = ok(await api('/orders/' + order.id + '/movement', { method: 'POST', body: {
@@ -208,7 +216,7 @@ test('photo evidence stays with the worker completion and expires independently'
   const packed = history.events[1];
   assert.equal(+stored.expiresAt - +new Date(packed.completedAt), 90 * 86400000);
   await WorkerEvidence.updateOne({ order: order._id, stage: 'packed' }, { $set: { expiresAt: new Date(0) } });
-  await WorkerEvidencePhoto.updateOne({ _id: photoId }, { $set: { expiresAt: new Date(0) } });
+  await WorkerEvidencePhoto.updateMany({ _id: { $in: [photoId, cartonId] } }, { $set: { expiresAt: new Date(0) } });
   await cleanupWorkerEvidencePhotos();
   assert.equal(objects.size, 0);
   assert.equal((await api('/packing/evidence/photos/' + photoId)).status, 404);
@@ -219,6 +227,61 @@ test('photo evidence stays with the worker completion and expires independently'
   assert.equal(report.find(card => card.orderId === order.id).work[0].evidenceMode, 'expired');
   await Order.deleteOne({ _id: order._id });
   assert.equal(ok(await api('/packing/evidence/history?orderNumber=' + order.orderNumber)).events.length, 2);
+
+  await t.test('optional pickup is replaceable only by the current packer and never changes work credit', async () => {
+    const f = await fixture({ courier: true });
+    const attemptId = randomUUID();
+    const base = '/packing/evidence/' + f.id;
+    const uploadAt = async (attempt, state, actor = packer) => api(base + '/pickup/' + attempt + '?revision=' + state.revision + '&photoRevision=' + state.photoRevision, { actor, method: 'POST', raw: picture });
+    const stagePhoto = async () => ok(await api(base + '/packed/' + attemptId + '?revision=0', {actor: packer, method: 'POST', raw: picture}), 201).photoId;
+    const carton = await stagePhoto(), original = await stagePhoto();
+    const pack = evidence => api('/packing/orders/' + f.id + '/packed', { actor: packer, method: 'POST', body: {expectedRevision: 0, evidence} });
+    const proof = { attemptId, mode:'photos', photos:[carton,original], categories:['carton','pickup_location'] };
+    assert.equal((await pack(proof)).status, 400);
+    proof.missing = {products:'Carton already sealed'};
+    ok(await pack(proof));
+    const before = await Order.findById(f.id);
+    const receipt = await WorkerWork.findOne({order:f.id}).lean();
+    const history = async () => ok(await api('/packing/evidence/history?orderId=' + f.id));
+    const card = async () => ok(await api('/packing/recent-work?period=packedReview',{actor:packer})).find(c=>c.orderId===f.id);
+    const start = await history();
+    assert.equal(start.events[0].evidence.missing.products,proof.missing.products);
+    assert.equal((await listRow(f)).packingEvidenceMode, 'partial');
+    assert.equal((await api(base + '/pickup/' + randomUUID() + '?revision=1&photoRevision=0', {
+      actor: customer, method: 'POST', raw: picture,
+    })).status, 403);
+    assert.deepEqual(start.shareable.map(p=>p.photoId),[carton, original]);
+    await WorkerEvidence.updateOne({ order: f.id, stage: 'packed' }, { $unset: { categories: 1 } });
+    const legacy = await history();
+    assert.deepEqual(legacy.shareable, []);
+    assert.deepEqual(legacy.events[0].evidence.photos, [carton, original]);
+    await WorkerEvidence.updateOne({ order: f.id, stage: 'packed' }, { $set: { categories: proof.categories } });
+    const current = (await card()).pickupPhoto;
+    assert.equal(current.exists,true);
+    assert.equal((await uploadAt(randomUUID(), current, driver)).status,403);
+    const key = randomUUID();
+    const added = ok(await uploadAt(key, current),201).photoId;
+    assert.equal(ok(await uploadAt(key, current),201).photoId,added);
+    assert.equal((await uploadAt(randomUUID(), current)).status,409);
+    const changed = await history();
+    assert.deepEqual(changed.shareable.map(p=>p.photoId),[carton,added]);
+    assert.equal(changed.events[0].pickupUpdates[0].photoId,added);
+    const share = id => api('/packing/evidence/photos/'+id+'?pickupFor='+f.id);
+    assert.equal((await share(original)).status,409);
+    assert.equal((await share(added)).status,200);
+    assert.equal((await share(photoId)).status,409);
+    assert.deepEqual((await Order.findById(f.id)).packedAt,before.packedAt);
+    assert.deepEqual(await WorkerWork.find({order:f.id}).lean(),[receipt]);
+    const latest = (await card()).pickupPhoto;
+    assert.equal(latest.revision, current.revision);
+    assert.equal(latest.photoRevision, current.photoRevision + 1);
+    const rev = latest.revision;
+    ok(await api('/packing/orders/'+f.id+'/reopen',{method:'POST',body:{expectedRevision:rev}}));
+    assert.deepEqual((await history()).shareable,[]);
+    assert.equal((await Order.findById(f.id).select('+pickupLocationPhoto')).pickupLocationPhoto, null);
+    assert.equal((await uploadAt(randomUUID(), latest)).status,409);
+    assert.ok(!(await card()));
+  });
 
   await t.test('worker and admin screens on a mobile viewport', { skip: !browserOrigin, timeout: 55000 }, async subtest => {
     const handoff = await fixture();
@@ -252,16 +315,18 @@ test('photo evidence stays with the worker completion and expires independently'
     await packerPage.goto(browserOrigin + '/packing/orders/' + handoff.id);
     await packerPage.getByRole('button', { name: 'Mark packed', exact: true }).click();
     let dialog = packerPage.getByRole('dialog', { name: 'Mark packed' });
-    await choosePhoto(packerPage, dialog, 'Choose from gallery', null, 'cartons.png');
+    const products = dialog.getByRole('group', { name: 'Products and quantities' });
+    const carton = dialog.getByRole('group', { name: 'Packed carton' });
+    await choosePhoto(packerPage, products, 'Choose from gallery', null, 'products.png');
     await dialog.getByRole('img', { name: 'Selected photo 1' }).waitFor();
     await choosePhoto(packerPage, dialog, 'Replace photo 1', null, 'replacement.png');
     assert.equal(await dialog.getByRole('img', { name: /^Selected photo/ }).count(), 1);
     await dialog.getByRole('button', { name: 'View selected photo 1' }).click();
     assert.equal(await dialog.getByRole('button', { name: 'Minimize selected photo 1' }).getAttribute('aria-expanded'), 'true');
     await dialog.getByRole('button', { name: 'Minimize selected photo 1' }).click();
-    await choosePhoto(packerPage, dialog, 'Take photo', 'environment', 'carton-2.png');
+    await choosePhoto(packerPage, carton, 'Take photo', 'environment', 'carton-2.png');
     for (let number = 3; number <= 4; number++) {
-      await dialog.locator('input[capture="environment"]').setInputFiles({ name: 'carton-' + number + '.png', mimeType: 'image/png', buffer: picture });
+      await carton.locator('input[capture="environment"]').setInputFiles({ name: 'carton-' + number + '.png', mimeType: 'image/png', buffer: picture });
     }
     await packerPage.setViewportSize({ width: 390, height: 550 });
     const confirmPosition = await dialog.getByRole('button', { name: 'Confirm packed', exact: true }).boundingBox();
@@ -279,10 +344,12 @@ test('photo evidence stays with the worker completion and expires independently'
     const reasonField = dialog.getByRole('textbox', { name: /Why couldn/ });
     assert.equal(await reasonField.inputValue(), '');
     assert.equal(await reasonField.evaluate(field => field === document.activeElement), true);
-    await dialog.getByRole('checkbox', { name: 'Unable to provide a photo' }).click();
+    await products.getByRole('checkbox', { name: 'Unable to provide a photo' }).click();
     assert.equal(await dialog.getByRole('textbox', { name: 'Note (optional)' }).inputValue(), 'Cartons by the door.');
     await packerPage.setViewportSize({ width: 390, height: 844 });
-    for (let number = 4; number >= 2; number--) await dialog.getByRole('button', { name: 'Remove photo ' + number }).click();
+    await choosePhoto(packerPage, products, 'Choose from gallery', null, 'products.png');
+    for (let number = 3; number >= 2; number--) await dialog.getByRole('button', { name: 'Remove photo ' + number }).click();
+    await choosePhoto(packerPage, dialog.getByRole('group', { name: /Pickup location/ }), 'Choose from gallery', null, 'circled.png');
     storageFailure = false;
     await dialog.getByRole('button', { name: 'Confirm packed', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' }).catch(async error => {
@@ -294,11 +361,13 @@ test('photo evidence stays with the worker completion and expires independently'
     const item = packerPage.getByRole('article').filter({ hasText: pickup.orderNumber.split('-').at(-1) });
     await item.getByRole('button', { name: 'Mark packed', exact: true }).click();
     dialog = packerPage.getByRole('dialog', { name: 'Mark packed' });
-    await dialog.getByRole('checkbox', { name: 'Unable to provide a photo' }).check();
+    await products.getByRole('checkbox').check();
     assert.equal(await dialog.getByText('Show the packed parcels and the order reference.').count(), 0);
     await dialog.getByRole('button', { name: 'Confirm packed', exact: true }).click();
     await dialog.getByText('Enter a short reason to confirm.').waitFor();
-    await dialog.getByRole('textbox', { name: /Why couldn/ }).fill('The camera would not open.');
+    await products.getByRole('textbox').fill('The camera would not open.');
+    await carton.getByRole('checkbox').check();
+    await carton.getByRole('textbox').fill('No camera.');
     const packedRequest = '**/api/packing/orders/' + pickup.id + '/packed';
     await packerPage.route(packedRequest, route => route.abort('failed'), { times: 1 });
     await packerPage.route('**/api/packing/evidence/' + pickup.id + '/packed/*', route => route.abort('failed'), { times: 1 });
@@ -317,6 +386,36 @@ test('photo evidence stays with the worker completion and expires independently'
     assert.ok((await Order.findById(pickup._id).select('+courierPickupAlert')).courierPickupAlert?.readyAt);
     assert.equal(await WorkerEvidence.countDocuments({ order: pickup._id }), 1);
 
+    await packerPage.goto(browserOrigin + '/packing?tab=recent');
+    await packerPage.getByRole('button', { name: 'Packed orders', exact: true }).click();
+    await item.getByRole('button', { name: 'Add pickup photo' }).click();
+    const later = packerPage.getByRole('dialog', { name: 'Add pickup photo' });
+    await choosePhoto(packerPage, later, 'Choose from gallery', null, 'outside.png');
+    await later.getByRole('button', { name: 'Save pickup photo' }).click();
+    await item.getByRole('button', { name: 'Update pickup photo' }).waitFor();
+
+    const adminPage = await open(admin);
+    await adminPage.goto(browserOrigin + '/admin/orders/' + handoff.id);
+    await adminPage.evaluate(() => {
+      Object.defineProperty(navigator, 'canShare', { value: ({ files }) => files.length > 0 });
+      Object.defineProperty(navigator, 'share', { value: async payload => {
+        window.sent = { keys: Object.keys(payload), files: payload.files.map(f => [f.name, f.type]) };
+      } });
+    });
+    await adminPage.getByRole('button', { name: 'Confirm handoff', exact: true }).click();
+    await adminPage.getByRole('button', { name: 'Pickup photos', exact: true }).click();
+    const sharing = adminPage.getByRole('button', { name: 'Share selected photos' });
+    await sharing.waitFor();
+    assert.equal(await sharing.isDisabled(), true);
+    await adminPage.getByRole('checkbox', { name: 'Packed carton 1' }).check();
+    await adminPage.getByRole('checkbox', { name: 'Pickup location' }).check();
+    await sharing.click();
+    await adminPage.waitForFunction(() => window.sent);
+    assert.deepEqual(await adminPage.evaluate(() => window.sent), {
+      keys: ['files'], files: [['carton-1.jpg','image/jpeg'], ['pickup-location.jpg','image/jpeg']],
+    });
+    await adminPage.evaluate(() => { window.sent = null; });
+
     const driverPage = await open(driver);
     await driverPage.goto(browserOrigin + '/packing/deliveries/' + handoff.id);
     await driverPage.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
@@ -333,7 +432,9 @@ test('photo evidence stays with the worker completion and expires independently'
     await dialog.waitFor({ state: 'hidden' });
     assert.equal((await Order.findById(handoff._id)).status, 'Delivered');
 
-    const adminPage = await open(admin);
+    await sharing.click();
+    await adminPage.getByText('No current carton or pickup location photos.').waitFor();
+    assert.equal(await adminPage.evaluate(() => window.sent), null, 'Stale selections are blocked after delivery');
     const evidenceRequest = '**/api/packing/evidence/history?orderId=' + handoff.id;
     await adminPage.route(evidenceRequest, route => route.fulfill({
       status: 503, json: { message: 'Temporary history failure' },
@@ -344,6 +445,9 @@ test('photo evidence stays with the worker completion and expires independently'
     await evidence.getByText('Could not load the work history.').waitFor();
     await evidence.getByRole('button', { name: 'Retry history', exact: true }).click();
     await evidence.getByText('Cartons by the door.').waitFor();
+    await evidence.getByText('Products and quantities').waitFor();
+    await evidence.getByText('Packed carton', { exact: true }).waitFor();
+    await evidence.getByText('Pickup location at packing').waitFor();
     await evidence.getByText('Reception prohibits photography.').waitFor();
     await evidence.getByRole('button', { name: 'View photo 1' }).click();
     assert.equal(await evidence.getByRole('button', { name: 'Minimize photo 1' }).getAttribute('aria-expanded'), 'true');
@@ -374,7 +478,11 @@ test('photo evidence stays with the worker completion and expires independently'
       .getByText('No photo · reason recorded', { exact: true }).waitFor();
 
     await adminPage.goto(browserOrigin + '/admin/orders/' + pickup.id);
-    await adminPage.getByRole('button', { name: 'Arrange pickup', exact: true }).waitFor();
+    await adminPage.getByRole('button', { name: 'Arrange pickup', exact: true }).click();
+    await adminPage.getByRole('button', { name: 'Pickup photos', exact: true }).click();
+    const download = adminPage.waitForEvent('download');
+    await adminPage.getByRole('button', { name: 'Download Pickup location' }).click();
+    assert.equal((await download).suggestedFilename(), 'pickup-location.jpg');
 
     await adminPage.goto(browserOrigin + '/admin/users/' + packer.id + '/edit');
     await adminPage.getByRole('button', { name: 'Work report', exact: true }).click();

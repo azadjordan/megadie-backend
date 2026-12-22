@@ -1,3 +1,5 @@
+import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
+import { deliveryIsOut } from './deliveryMovementState.js';
 import { fulfillmentEnabled, packingInstruction } from './fulfillmentState.js';
 import mongoose from 'mongoose';
 import WorkerWork from '../models/workerWorkModel.js';
@@ -112,6 +114,7 @@ function groupRecords(records, admin = false, now = new Date(), expiredPhotos) {
       orderId: key, orderNumber: row.orderNumber, customerName: row.customerName, label: row.label,
       items: row.items.map(item => ({ sku: item.sku, name: item.name, qty: item.qty, unit: item.unit || 'units' })),
       ...(Array.isArray(row.pickedFrom) ? { pickedFrom: row.pickedFrom } : {}),
+      ...(row.pickupPhoto ? { pickupPhoto: row.pickupPhoto } : {}),
       ...(row.reviewUntil ? { reviewUntil: row.reviewUntil, reviewStatus: row.reviewStatus } : {}),
       work: [], version: row.orderRevision || 0,
     });
@@ -172,7 +175,7 @@ async function packedReviewRecords(worker, now, orderId, session = null) {
         { deliveryHistory: { $elemMatch: { action: { $in: ['delivered', 'collected'] }, at: { $gte: window.start } } } },
       ] },
     ],
-  }).select('status packedAt packedBy packingWorker packingHandoverAt packingSentAt deliveredAt orderNumber user orderItems +packingActivity +deliveryHistory +reservationRevision').limit(10001).session(session).lean();
+  }).select('status stockReturn stockFinalizedAt deliveryMovement +pickupLocationPhoto +pickupPhotoRevision packedAt packedBy packingWorker packingHandoverAt packingSentAt deliveredAt orderNumber user orderItems +packingActivity +deliveryHistory +reservationRevision').limit(10001).session(session).lean();
   if (orders.length > 10000) reject('Too many packed orders to review.', 422);
   const receipts = await WorkerWork.find({ order: { $in: orders.map(order => order._id) }, worker, type: 'packed', active: true }).session(session).lean();
   const credited = new Set(receipts.map(receipt => id(receipt.order)));
@@ -185,7 +188,12 @@ async function packedReviewRecords(worker, now, orderId, session = null) {
   return receipts.flatMap(receipt => {
     const order = byOrder.get(id(receipt.order));
     if (!order || !samePackingCompletion(order.packedAt, receipt.completedAt) || +new Date(receipt.completedAt) >= +window.end) return [];
-    if (order.status === 'Shipping') return [{ ...receipt, reviewStatus: 'awaiting-delivery', reviewUntil: new Date(+dubaiDayStart(now) + 86400000) }];
+    if (order.status === 'Shipping') {
+      const canEdit = workerEvidenceEnabled() && !order.stockReturn?.task && !order.stockFinalizedAt &&
+        order.packingSentAt && !deliveryIsOut(order) && !receipt.legacy && id(receipt.actor) === id(worker) && id(order.packingWorker) === id(worker);
+      return [{ ...receipt, reviewStatus: 'awaiting-delivery', reviewUntil: new Date(+dubaiDayStart(now) + 86400000),
+        ...(canEdit ? { pickupPhoto: { revision: order.reservationRevision || 0, photoRevision: order.pickupPhotoRevision || 0, exists: Boolean(order.pickupLocationPhoto) } } : {}) }];
+    }
     const delivered = (order.deliveryHistory || []).filter(event => custodyEvents.has(event.action)).at(-1);
     const completedAt = delivered ? (['delivered', 'collected'].includes(delivered.action) ? delivered.at : null) : order.deliveredAt;
     if (!completedAt || +new Date(completedAt) < +window.start || +new Date(completedAt) >= +window.end) return [];

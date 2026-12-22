@@ -84,7 +84,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     const currentActor = await User.findOneAndUpdate({ _id: actor._id, $or: [{ isAdmin: true }, { isWorker: true }] }, { $inc: { staffRevision: 1 } }, { new: true, session });
     if (!currentActor) reject('Your worker access changed. Sign in again.', 403);
     actor = currentActor;
-    const proof = action === 'delivered' ? completionEvidence(body.evidence, actor) : null;
+    const proof = action === 'delivered' ? completionEvidence(body.evidence, actor, 'delivered') : null;
     if (proof && await findCompletedEvidence({ orderId, stage: 'delivered', actor, proof, session })) return;
     const filter = { _id: orderId };
     if (expectedRevision === 0) filter.$or = [{ reservationRevision: 0 }, { reservationRevision: { $exists: false } }];
@@ -237,6 +237,8 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       else clearPlan(order);
       order.deliveryMovement = undefined;
     }
+    // A pickup location stops being current as soon as custody changes.
+    order.pickupLocationPhoto = null;
     const eventAction = method === 'collection' && action === 'delivered' ? 'collected' : action;
     order.deliveryHistory.push({ action: eventAction, method, handler, worker: driverId || undefined, owner: owner?._id || current?.owner, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
     if (eventAction === 'delivered' && method === 'company') {

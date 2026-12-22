@@ -14,7 +14,8 @@ const handle = work => asyncHandler(async (req, res) => {
 export const uploadEvidence = handle(async (req, res) => {
   const { orderId, stage, attemptId } = req.params;
   const revision = typeof req.query.revision === 'string' && /^\d+$/.test(req.query.revision) ? Number(req.query.revision) : -1;
-  const photoId = await stageEvidencePhoto({ orderId, stage, attemptId, revision, actor: req.user, bytes: req.body });
+  const photoRevision = typeof req.query.photoRevision === 'string' && /^\d+$/.test(req.query.photoRevision) ? Number(req.query.photoRevision) : -1;
+  const photoId = await stageEvidencePhoto({ orderId, stage, attemptId, revision, photoRevision, actor: req.user, bytes: req.body });
   res.status(201).json({ data: { photoId } });
 });
 
@@ -28,6 +29,6 @@ export const readOrderEvidence = handle(async (req, res) => {
 });
 
 export const readWorkerPhoto = handle(async (req, res) => {
-  const photo = await getEvidencePhoto(req.params.photoId);
+  const photo = await getEvidencePhoto(req.params.photoId, req.query.pickupFor);
   res.set('X-Content-Type-Options', 'nosniff').type('image/jpeg').send(photo);
 });

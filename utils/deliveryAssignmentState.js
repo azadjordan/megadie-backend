@@ -26,6 +26,7 @@ export function setDeliveryWorker(order, worker, actor) {
   const previous = deliveryWorkerId(order), next = worker ? id(worker) : '';
   order.deliveryWorker = worker?._id || null;
   if (previous === next) return;
+  order.pickupLocationPhoto = null;
   order.deliveryHistory ||= [];
   order.deliveryHistory.push({ action: 'assigned', worker: worker?._id, previousWorker: previous || undefined,
     handler: worker?.name || '', actor: actor._id, actorName: actor.name,

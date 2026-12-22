@@ -46,6 +46,8 @@ const orderSchema = new mongoose.Schema(
     deliveryWorker: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
     deliveryOwner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     manualPreparationAt: Date,
+    pickupPhotoRevision: { type: Number, select: false },
+    pickupLocationPhoto: { type: mongoose.Schema.Types.ObjectId, select: false },
     driverInstructions: { type: String, maxlength: 1000 },
     pickupPlan: { type: String, enum: ['courier', 'company', 'collection', 'undecided'] },
     courierBooking: { type: new mongoose.Schema({

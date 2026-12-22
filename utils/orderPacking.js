@@ -193,6 +193,7 @@ export async function sendToWorker({ orderId, actor, expectedRevision, workerId,
     order.packingWorker = worker._id; order.assignedTo = worker.name;
     order.packingSentAt ||= new Date(); order.preparationMode = mode;
     const setsPickupPlan = pickupPlan !== undefined && mode === 'prepare_only' && !previousDriver;
+    if (setsPickupPlan && order.pickupPlan !== pickupPlan) order.pickupLocationPhoto = null;
     if (setsPickupPlan) order.pickupPlan = pickupPlan;
     order.deliveryDetails = details; order.deliveryRevision = (order.deliveryRevision || 0) + 1;
     order.packingSummary = packingSummary(order, rows);
@@ -234,7 +235,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
   if (expectedRevision === undefined) throw new ReservationError("Reload current packing progress before saving.", 400);
   return transaction(async session => {
     const current = await lockActor(actor, session);
-    const proof = action === 'packed' ? completionEvidence(evidence, current) : null;
+    const proof = action === 'packed' ? completionEvidence(evidence, current, 'packed') : null;
     if (proof && await findCompletedEvidence({ orderId, stage: 'packed', actor: current, proof, session })) {
       return getPackingView(orderId, current, session);
     }
@@ -245,6 +246,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
     assertAccess(order, current);
     if (action === "reopen") {
       if (!current.isAdmin) throw new ReservationError("Only an admin can reopen packing.", 403);
+      order.pickupLocationPhoto = null;
       await voidWorkerWork(order, 'packed', 'reopened', session);
       order.packedAt = undefined; order.packedBy = undefined;
       activity(order, current, "REOPENED");
@@ -252,6 +254,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       const rows = await allocationsFor(orderId, session);
       if (!packingReadyToFinish(order, rows)) throw new ReservationError("Collect every ordered quantity and resolve picking shortages before marking Packed.");
       order.packedAt = new Date(); order.packedBy = current._id;
+      order.pickupLocationPhoto = proof?.photos[proof.categories.indexOf('pickup_location')] || null;
       activity(order, current, "PACKED");
       order.packingActivity.at(-1).at = order.packedAt;
       const sourceKey = await recordWorkerWork({ order, type: 'packed', worker: order.packingWorker, actor: current,

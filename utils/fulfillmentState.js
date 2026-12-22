@@ -94,6 +94,7 @@ export function adminPlan(order, staff, pickup) {
 }
 
 export function clearPlan(order) {
+  order.pickupLocationPhoto = null;
   order.deliveryWorker = null;
   order.deliveryOwner = undefined;
   order.pickupPlan = 'undecided';

@@ -143,6 +143,7 @@ export async function saveFulfillment(orderId, actor, body) {
         order.courierBooking = undefined;
       }
       const person = method === 'company' ? await staffMember(owner || worker, owner ? 'owner' : 'worker', session) : null;
+      if (method !== previous.method || previous.person !== id(person)) order.pickupLocationPhoto = null;
       order.pickupPlan = method;
       order.deliveryOwner = owner ? person._id : undefined;
       order.deliveryWorker = worker ? person._id : null;
