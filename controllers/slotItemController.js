@@ -1,3 +1,4 @@
+import Product from "../models/productModel.js";
 import asyncHandler from "../middleware/asyncHandler.js";
 import mongoose from "mongoose";
 import SlotItem from "../models/slotItemModel.js";
@@ -7,6 +8,12 @@ import { applySlotOccupancyDelta } from "../utils/slotOccupancy.js";
 import { logInventoryMovement, getUnitCbm } from "../utils/inventoryMovement.js";
 import { slotHeld, lockSlotWrites } from '../utils/slotWriteGuard.js';
 import { transferSlotStock } from '../utils/transferSlotStock.js';
+
+// Fence an incoming row against a concurrent product volume edit, even on an empty shelf.
+async function lockProductVolumes(ids, session) {
+  await Product.updateMany({ _id: { $in: ids } }, { $inc: { inventoryRevision: 1 } },
+    { session, timestamps: false });
+}
 
 const hasReservedAllocations = async (slotId, productIds, session = null) => {
   if (!productIds || productIds.length === 0) return false;
@@ -277,6 +284,7 @@ export const adjustSlotItem = asyncHandler(async (req, res) => {
         );
       }
 
+      await lockProductVolumes([productId], session);
       let item = await SlotItem.findOne({
         product: productId,
         slot: slotId,
@@ -298,7 +306,7 @@ export const adjustSlotItem = asyncHandler(async (req, res) => {
       const nextCbm = Number(saved.cbm || 0);
       const deltaCbm = nextCbm - prevCbm;
       if (deltaCbm) {
-        await applySlotOccupancyDelta(slotId, deltaCbm, session);
+        await applySlotOccupancyDelta(slotId, deltaCbm, session, req.body);
       }
 
       const unitCbm = getUnitCbm(deltaCbm, deltaValue);
@@ -383,6 +391,7 @@ export const adjustSlotItemsBulk = asyncHandler(async (req, res) => {
         );
       }
 
+      await lockProductVolumes(productIds, session);
       const existingItems = await SlotItem.find({
         slot: slotId,
         product: { $in: productIds },
@@ -446,7 +455,7 @@ export const adjustSlotItemsBulk = asyncHandler(async (req, res) => {
       }
 
       if (totalDeltaCbm) {
-        await applySlotOccupancyDelta(slotId, totalDeltaCbm, session);
+        await applySlotOccupancyDelta(slotId, totalDeltaCbm, session, req.body);
       }
 
       const populatedItems = await SlotItem.find({ _id: { $in: savedIds } })
@@ -525,6 +534,7 @@ export const correctSlotItemCount = asyncHandler(async (req, res) => {
         throw new Error("Slot not found.");
       }
 
+      await lockProductVolumes([productId], session);
       let item = await SlotItem.findOne({
         product: productId,
         slot: slotId,
@@ -752,7 +762,7 @@ export const moveSlotItems = asyncHandler(async (req, res) => {
       }
 
       movedCount = await transferSlotStock({ source: fromSlot, destination: toSlot, items: slotItems,
-        quantities: moveMap, actor: req.user?._id, session });
+        quantities: moveMap, manual: req.body, actor: req.user?._id, session });
     });
   } finally {
     session.endSession();

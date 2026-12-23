@@ -1,3 +1,4 @@
+import { ribbonStorage } from '../utils/ribbonStorage.js';
 // Read-only database audit. No server startup, saves, updates, or index creation.
 // Run from backend: node operations/audit-ribbon-catalog.mjs [photos-root] [output-dir]
 import fs from 'node:fs/promises';
@@ -18,7 +19,8 @@ const photos = process.argv[2] || '/Users/azad/Documents/Business/Megadie Websit
 const output = process.argv[3] || path.join('/Users/azad/Backups/megadie', 'ribbon-catalog-audit-' + new Date().toISOString().replaceAll(':', '-'));
 const issues = [], proposed = [], existing = [], images = [];
 const issue = (severity, kind, details) => issues.push({ severity, kind, ...details });
-const sizes = [['1/2 inch', '1/2INCH', 0.0001], ['3/4 inch', '3/4INCH', 0.000175], ['1 inch', '1INCH', 0.0002]];
+const sizes = Object.entries(ribbonStorage.profiles).map(([size, profile]) =>
+  [size, size.replace(' inch', 'INCH'), profile.cbm]);
 const connection = await mongoose.connect(process.env.MONGO_URI, { autoIndex: false, autoCreate: false, monitorCommands: true });
 // Monitor for unexpected commands. This is detection, not database authorization;
 // use a MongoDB read-only account when available for server-enforced protection.

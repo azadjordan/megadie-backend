@@ -1,3 +1,5 @@
+import { standardShelfCbm } from '../utils/ribbonStorage.js';
+import { rebuildSlotVolumes } from '../utils/rebuildSlotVolumes.js';
 // controllers/slotController.js
 import asyncHandler from "../middleware/asyncHandler.js";
 import Slot from "../models/slotModel.js";
@@ -6,7 +8,7 @@ import OrderAllocation from "../models/orderAllocationModel.js";
 import { SLOT_UNITS } from "../constants.js";
 import { computeFillPercent } from "../utils/slotOccupancy.js";
 import { transaction, ReservationError } from '../utils/orderReservations.js';
-import { slotHeld, lockSlotWrites } from '../utils/slotWriteGuard.js';
+import { lockSlotWrites, activeReturnShelfIds } from '../utils/slotWriteGuard.js';
 
 /* =========================
    GET /api/slots
@@ -123,42 +125,11 @@ export const rebuildSlotOccupancy = asyncHandler(async (req, res) => {
   const filter = {};
   if (store) filter.store = store;
 
-  const slots = await Slot.find(filter).select("_id cbm occupiedCbm makeSpaceJob slotInspection +inventoryRevision").lean();
-  if (!slots.length) {
-    res.status(200).json({
-      success: true,
-      message: "No slots found to rebuild.",
-      data: { updated: 0, store: store || null },
-    });
-    return;
-  }
-
-  const slotIds = slots.map((slot) => slot._id);
-  const occRows = await SlotItem.aggregate([
-    { $match: { slot: { $in: slotIds } } },
-    { $group: { _id: "$slot", occupiedCbm: { $sum: "$cbm" } } },
-  ]);
-  const occBySlot = new Map(
-    occRows.map((row) => [String(row._id), row.occupiedCbm || 0])
-  );
-
-  const updates = slots.filter(slot => !slotHeld(slot)).map((slot) => {
-    const occupied = occBySlot.get(String(slot._id)) || 0;
-    const fillPercent = computeFillPercent(slot.cbm, occupied);
-    return {
-      updateOne: {
-        filter: { _id: slot._id, makeSpaceJob: null, slotInspection: null, inventoryRevision: slot.inventoryRevision ?? null },
-        update: { $set: { occupiedCbm: occupied, fillPercent }, $inc: { inventoryRevision: 1 } },
-      },
-    };
-  });
-
-  const updatedCount = updates.length ? (await Slot.bulkWrite(updates)).matchedCount : 0;
-
+  const result = await transaction(session => rebuildSlotVolumes(filter, session, { skipHeld: true }));
   res.status(200).json({
     success: true,
     message: "Slot occupancy rebuilt successfully.",
-    data: { updated: updatedCount, skipped: slots.length - updatedCount, store: store || null },
+    data: { ...result, store: store || null },
   });
 });
 
@@ -182,13 +153,14 @@ export const getSlotById = asyncHandler(async (req, res) => {
      - store (string, required)
      - unit (string, required)
      - position (number, required)
-     - cbm (number, required)
+     - cbm (number, optional for standard AE1 shelves)
      - isActive (boolean, optional)
      - notes (string, optional)
    ========================= */
 export const createSlot = asyncHandler(async (req, res) => {
   const { store, unit, position, cbm, isActive, notes } = req.body || {};
-  if (!store || !unit || typeof position === "undefined" || typeof cbm === "undefined") {
+  const capacity = cbm === undefined && store === 'AE1' && /^[A-R]$/.test(unit) ? standardShelfCbm : cbm;
+  if (!store || !unit || typeof position === "undefined" || typeof capacity === "undefined") {
     res.status(400);
     throw new Error("store, unit, position, and cbm are required.");
   }
@@ -197,7 +169,7 @@ export const createSlot = asyncHandler(async (req, res) => {
     store: String(store).trim(),
     unit: String(unit).trim(),
     position: Number(position),
-    cbm: Number(cbm),
+    cbm: Number(capacity),
     isActive: typeof isActive === "boolean" ? isActive : true,
     notes: typeof notes === "string" ? notes.trim() : undefined,
   });
@@ -227,6 +199,7 @@ export const updateSlot = asyncHandler(async (req, res) => {
     }
     if (typeof cbm !== "undefined" && Number(cbm) !== slot.cbm) {
       changes.cbm = { from: slot.cbm, to: Number(cbm) }; slot.cbm = Number(cbm);
+      slot.fillPercent = computeFillPercent(slot.cbm, slot.occupiedCbm);
     }
     if (typeof isActive !== "undefined" && !!isActive !== slot.isActive) {
       changes.isActive = { from: slot.isActive, to: !!isActive }; slot.isActive = !!isActive;
@@ -237,7 +210,9 @@ export const updateSlot = asyncHandler(async (req, res) => {
 
     if (Object.keys(changes).some(key => ['cbm', 'store', 'unit', 'position', 'isActive'].includes(key))) {
       await lockSlotWrites([slot._id], session);
-      if (slot.returnCapacityCbm > 0) throw new ReservationError('This slot has space held for a return. Resolve that task before changing the location.');
+      if (slot.returnCapacityCbm > 0 || (changes.cbm && (await activeReturnShelfIds(session)).has(String(slot._id)))) {
+        throw new ReservationError('This slot is part of a return. Resolve that task before changing the location.');
+      }
     }
     const updated = await slot.save({ session });
     return { updated, changes };

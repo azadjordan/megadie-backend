@@ -1,3 +1,6 @@
+import StockReturn from '../models/stockReturnModel.js';
+import { ribbonCbm, ribbonStorage } from '../utils/ribbonStorage.js';
+import { rebuildSlotVolumes } from '../utils/rebuildSlotVolumes.js';
 // controllers/productAdminController.js
 import Product from "../models/productModel.js";
 import Category from "../models/categoryModel.js";
@@ -53,6 +56,7 @@ export const getProductMeta = asyncHandler(async (_req, res) => {
     message: "Product meta retrieved successfully.",
     data: {
       productTypes: PRODUCT_TYPES,
+      ribbonStorage,
       sizes: SIZES,
       grades: GRADES,
       variants: VARIANTS,
@@ -218,6 +222,9 @@ export const updateProduct = asyncHandler(async (req, res) => {
     if (Object.prototype.hasOwnProperty.call(incoming, "priceRule")) {
       incoming.priceRule = await ensureValidPriceRule(res, incoming.priceRule);
     }
+    const originalCbm = product.cbm;
+    const originalCategory = product.category;
+    const wasRibbon = product.productType === "Ribbon";
     const changes = {};
 
     Object.keys(incoming).forEach((key) => {
@@ -225,6 +232,7 @@ export const updateProduct = asyncHandler(async (req, res) => {
       if (['_id', 'id', 'sku', 'inventoryRevision'].includes(key)) return;
 
       const before = product[key];
+      if (key === 'category' && String(before) === String(incoming[key])) return;
       const after = incoming[key] ?? before;
 
       const changed =
@@ -239,14 +247,34 @@ export const updateProduct = asyncHandler(async (req, res) => {
       }
     });
 
+    if (['cbm','size','packingUnit','category','productType'].some(key => Object.hasOwn(changes, key))) {
+      const category = await Category.findById(product.category).select('key productType').session(session).lean();
+      const automatic = ribbonCbm(product, category);
+      if (automatic !== null) product.cbm = automatic;
+      else if (wasRibbon && (changes.packingUnit || changes.size || String(originalCategory) !== String(product.category)) &&
+        (incoming.cbm == null || incoming.cbm === '')) {
+        throw new ReservationError('Enter the volume for the new packing unit.', 400);
+      }
+      if (originalCbm !== product.cbm) changes.cbm = { from: originalCbm, to: product.cbm };
+      else delete changes.cbm;
+    }
     const affectsShelfStock = ['cbm', 'packingUnit', 'productType', 'category', 'size', 'color', 'variant', 'grade', 'finish', 'catalogCode'].some(key => Object.hasOwn(changes, key));
     if (affectsShelfStock) {
+      if (changes.cbm && await StockReturn.exists({ state: 'active', $or: [
+        { 'lines.product': product._id }, { 'reservations.product': product._id },
+      ] }).session(session)) {
+        throw new ReservationError('Finish the active return before changing this product volume.');
+      }
       const slots = await SlotItem.distinct('slot', { product: product._id, qty: { $gt: 0 } }).session(session);
       if (await Slot.exists({ _id: { $in: slots }, $or: [{ makeSpaceJob: { $ne: null } }, { slotInspection: { $ne: null } }] }).session(session)) {
         throw new ReservationError('This product is in an active inventory check or move. Finish the task before changing its measurements or SKU details.');
       }
     }
     const updated = await product.save({ session });
+    if (updated.cbm !== originalCbm) {
+      const ids = await SlotItem.distinct('slot', { product: updated._id }).session(session);
+      await rebuildSlotVolumes({ _id: { $in: ids } }, session);
+    }
     return { updated, changes };
   });
 

@@ -75,6 +75,7 @@ if (process.env.NODE_ENV !== "production") {
 
 // ✅ Root endpoint
 app.get("/", (req, res) => {
+  if (process.env.RENDER_GIT_COMMIT) res.set("X-Release", process.env.RENDER_GIT_COMMIT.slice(0, 10));
   res.send("API is running...");
 });
 

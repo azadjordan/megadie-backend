@@ -7,7 +7,7 @@ import { ReservationError } from './slotWriteGuard.js';
 export const cbmEpsilon = 1e-8;
 
 // Callers hold both slot records and enforce their own authorization and policy.
-export async function transferSlotStock({ source, destination, items, quantities, actor, session, maximumCbm, meta }) {
+export async function transferSlotStock({ source, destination, items, quantities, actor, session, maximumCbm, manual, meta }) {
   const productIds = items.map(item => item.product);
   const products = await Product.find({ _id: { $in: productIds } }).select('cbm').session(session).lean();
   const unitVolumes = new Map(products.map(product => [String(product._id), product.cbm]));
@@ -65,6 +65,6 @@ export async function transferSlotStock({ source, destination, items, quantities
     throw new ReservationError('This placement would exceed the estimated room in the destination.');
   }
   await applySlotOccupancyDelta(source._id, sourceDelta, session);
-  await applySlotOccupancyDelta(destination._id, destinationDelta, session);
+  await applySlotOccupancyDelta(destination._id, destinationDelta, session, manual);
   return transfers.length;
 }

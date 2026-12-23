@@ -19,7 +19,8 @@ test('controlled mixing frees a slot, preserves exact SKUs, and respects picking
   const b = slot('L2', { Hunter: 26 });
   assert.equal(pair(a,b).frees, true);
   assert.equal(pair(a,b).grouped, 0);
-  assert.equal(pair(a,slot('A1',{ White: 32 })).grouped, 1);
+  assert.equal(pair(a,slot('A1',{ White: 32 })), null);
+  assert.equal(pair(a,slot('A1',{ White: 27 })).grouped, 1);
   assert.equal(pair(a,slot('A1',{ 'White-B+': 2 })), null);
   assert.equal(pair(a,slot('A1',{ Black: 33 })), null);
   assert.equal(pair(a,slot('A1',{ Red: 3, Green: 3, Blue: 4, Yellow: 1 })), null);
@@ -38,7 +39,7 @@ test('whole-line matches simplify a shelf, and easy grouping can beat a burdenso
   assert.equal(pair(a,b).frees,false);
   assert.equal(pair(a,b).added,0);
   const small = pair(slot('E1',{ Black:5, Green:20 }),slot('E2',{ Black:30 }));
-  const large = pair(slot('E1',{ White:40 }),slot('R1',{ Green:2,Blue:6 }));
+  const large = pair(slot('E1',{ White:37 }),slot('R1',{ Green:2,Blue:6 }));
   assert.ok(small.score > large.score);
   assert.equal(pair(slot('E1',{ Green:1 }),slot('E2',{ Green:1, Red:1, Black:1, Blue:1, Pink:1 })).grouped,1);
 });

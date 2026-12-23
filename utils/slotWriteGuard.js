@@ -1,3 +1,4 @@
+import StockReturn from '../models/stockReturnModel.js';
 import Slot from '../models/slotModel.js';
 
 export class ReservationError extends Error {
@@ -23,4 +24,19 @@ export async function lockSlotWrites(slotIds, session, jobId, inspectionId) {
       throw new ReservationError(`${slot.label} is being checked or reorganized. Choose another slot or wait until the inventory work is saved.`);
     }
   }
+}
+
+export async function activeReturnShelfIds(session) {
+  const activeReturns = await StockReturn.find({ state: 'active' })
+    .select('reservations.slot lines.slot lines.alternates.slot lines.issue.slot').session(session).lean();
+  const blocked = new Set();
+  for (const task of activeReturns) {
+    for (const row of task.reservations || []) blocked.add(String(row.slot));
+    for (const line of task.lines || []) {
+      blocked.add(String(line.slot));
+      if (line.issue?.slot) blocked.add(String(line.issue.slot));
+      for (const alternate of line.alternates || []) blocked.add(String(alternate.slot));
+    }
+  }
+  return blocked;
 }

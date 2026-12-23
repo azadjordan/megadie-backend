@@ -75,6 +75,10 @@ const errorHandler = (err, req, res, next) => {
     message = "Token has expired";
   }
 
+  if (err instanceof ReservationError && err.capacityWarning) {
+    return res.status(409).json({ message, capacityWarning: err.capacityWarning });
+  }
+
   // Fallback
   res.status(statusCode).json({
     message,

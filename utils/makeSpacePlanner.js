@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import Slot from '../models/slotModel.js';
 import SlotItem from '../models/slotItemModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
-import StockReturn from '../models/stockReturnModel.js';
+import { activeReturnShelfIds } from './slotWriteGuard.js';
 import { cbmEpsilon } from './transferSlotStock.js';
 import { reservationId as id } from './orderReservationPlan.js';
 
@@ -20,17 +20,8 @@ export function tokenFor(value) {
 
 export async function readBlockedShelfIds(ids, session = null) {
   const reserved = await OrderAllocation.distinct('slot', { slot: { $in: ids }, ...stockBlocked }).session(session);
-  const activeReturns = await StockReturn.find({ state: 'active' })
-    .select('reservations.slot lines.slot lines.alternates.slot lines.issue.slot').session(session).lean();
-  const blocked = new Set(reserved.map(id));
-  for (const task of activeReturns) {
-    for (const row of task.reservations || []) blocked.add(id(row.slot));
-    for (const line of task.lines || []) {
-      blocked.add(id(line.slot));
-      if (line.issue?.slot) blocked.add(id(line.issue.slot));
-      for (const alternate of line.alternates || []) blocked.add(id(alternate.slot));
-    }
-  }
+  const blocked = await activeReturnShelfIds(session);
+  for (const slot of reserved) blocked.add(id(slot));
   return blocked;
 }
 

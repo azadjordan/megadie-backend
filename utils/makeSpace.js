@@ -1,3 +1,4 @@
+import { organizationLimit } from './ribbonStorage.js';
 import { organizePair, pairFitKey, planOrganization } from './organizeStockPlanner.js';
 import { inspectionProgress, beginMoveCheck, changeMoveCheck } from './slotInspection.js';
 import { currentPair, pairIds, processCheck, recheckPair, rememberPair, verifiedResult, verifyPlan } from './organizeStock.js';
@@ -314,7 +315,7 @@ async function placeStock(job, actor, body, session) {
     fail('A product’s volume or packing unit changed. Ask an admin to verify the placement.');
   }
   await transferSlotStock({ source, destination, items, quantities: bySlotItem, actor: actor._id, session,
-    maximumCbm: destination.cbm * (job.phase ? 1 : fillCeiling), meta: { makeSpaceJob: job._id, attemptId: body.requestId } });
+    maximumCbm: job.phase ? organizationLimit(destination.cbm) : destination.cbm * fillCeiling, meta: { makeSpaceJob: job._id, attemptId: body.requestId } });
   job.placements.push({ destination: step.destination, items: placed, at: new Date(), actor: actor._id, attemptId: body.requestId });
   if (job.phase) {
     job.partial = !complete;

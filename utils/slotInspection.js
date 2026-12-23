@@ -235,7 +235,8 @@ async function saveCounts(inspection, worker, body, session) {
       if (!counts.has(productId) && row.qty === 0) await row.deleteOne({ session });
     }
     if (!Number.isFinite(occupied)) fail('The counted inventory volume is too large.', 400);
-    await setSlotOccupancy(shelf.slotId, occupied, session);
+    const savedSlot = await setSlotOccupancy(shelf.slotId, occupied, session);
+    shelf.overCapacity = occupied > savedSlot.cbm + 1e-8;
     shelf.actual = actual;
     shelf.correctionCount = correctionCount;
   }

@@ -1,3 +1,4 @@
+import { ribbonStorage } from '../utils/ribbonStorage.js';
 // Read-only reconciliation. No apply mode and no database writes.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -69,7 +70,7 @@ for(const g of groups.values()){
  if(cats.length!==1||candidates.length!==1||locations.length!==1){note('blocker','ambiguous_or_missing_match',{row:g,categoryMatches:cats.length,productMatches:candidates.length,slotMatches:locations.length});continue;}
  const p=candidates[0],s=locations[0];
  if(p.isActive===false||p.isAvailable===false||s.isActive===false||cats[0].isActive===false)note('blocker','inactive_match',{lines:g.lines,product:p.name,slot:s.label});
- const expected={'1/2 inch':0.0001,'3/4 inch':0.000175,'1 inch':0.0002}[g.size];
+ const expected=ribbonStorage.profiles[g.size]?.cbm;
  if(p.cbm!==expected)note('blocker','unexpected_unit_cbm',{product:p.name,actual:p.cbm,expected});
  const existing=data.slotitems.filter(i=>id(i.product)===id(p._id)&&id(i.slot)===id(s._id));
  if(existing.length>1)note('blocker','duplicate_slot_items',{product:id(p._id),slot:s.label});

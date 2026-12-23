@@ -1,3 +1,4 @@
+import { ribbonStorage } from '../utils/ribbonStorage.js';
 // Preview by default. Apply requires --apply and --expect-count=N.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -27,7 +28,7 @@ try {
   const cats=categories.filter(c=>c.key===r.material && c.isActive!==false);
   if(cats.length!==1)throw Error('Category missing or ambiguous');
   const cat=cats[0];
-  const sizeMap={'1/2 inch':['1/2INCH',0.0001],'3/4 inch':['3/4INCH',0.000175],'1 inch':['1INCH',0.0002]};
+  const sizeMap=Object.fromEntries(Object.entries(ribbonStorage.profiles).map(([size, p]) => [size,[size.replace(' inch','INCH'),p.cbm]]));
   if(!cat||!['grosgrain','satin'].includes(r.material)||!sizeMap[r.size]||r.grade!=='A+'||r.packingUnit!=='100yd Roll'||!/^\d{3}$/.test(r.code)||r.code!==r.catalogCode)throw Error('Manifest outside approved scope');
   const [sizeToken,cbm]=sizeMap[r.size];const satin=r.material==='satin';
   const priceRule=`RIB|${satin?'SAT':'GRO'}|${sizeToken}|${satin?'SF|':''}A+|100YD-ROLL`;

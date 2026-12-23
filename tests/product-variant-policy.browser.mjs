@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-const origin = 'http://localhost:5173', productId = '100000000000000000000001';
+const origin = process.env.PACKING_TEST_ORIGIN || 'http://localhost:5173', productId = '100000000000000000000001';
 test('product editors offer only plastic cores for tape, including cached older metadata', { timeout: 60000 }, async t => {
   const browser = await chromium.launch({ headless: true }); t.after(() => browser.close());
   for (const edit of [false, true]) await t.test(edit ? 'edit tape and preserve unspecified legacy cores' : 'create tape and switch product types', async t => {
@@ -15,7 +15,8 @@ test('product editors offer only plastic cores for tape, including cached older 
       if (path === '/users/account/profile') return reply({ data: { _id: 'admin', name: 'Admin', isAdmin: true, approvalStatus: 'Approved', sessionId: 'variant-browser', sessionExpiresAt: Date.now() + 1800000, sessionAbsoluteExpiresAt: Date.now() + 28800000, sessionServerTime: Date.now() } });
       if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
       if (path === '/users/session/activity') return reply({ data: {} });
-      if (path === '/products/meta') return reply({ data: { productTypes: ['Double Face Tape', 'Ribbon'], variants: ['Plastic Core', 'Paper Core'], sizes: ['6 mm', '12 mm'], grades: [], finishes: [], packingUnits: ['50m Roll'], tags: [], ribbonCatalogCodes: [], skuTokens: {} } });
+      if (path === '/products/meta') return reply({ data: { productTypes: ['Double Face Tape', 'Ribbon'], variants: ['Plastic Core', 'Paper Core'], sizes: ['6 mm', '12 mm', '1 inch'], grades: [], finishes: [], packingUnits: ['50m Roll', '100yd Roll', '150yd Bundle'],
+        ribbonStorage: { materials: ['satin'], packingUnit: '100yd Roll', profiles: { '1 inch': { count: 13, cbm: 0.01651653 / 13 } } }, tags: [], ribbonCatalogCodes: [], skuTokens: {} } });
       if (path === '/categories') return reply({ data: [{ _id: 'paper', key: 'paper', label: 'Paper', productType: 'Double Face Tape' }, { _id: 'satin', key: 'satin', label: 'Satin', productType: 'Ribbon' }] });
       if (path === '/price-rules') return reply({ data: [{ _id: 'rule', code: 'TAPE-SHARED', productType: 'Double Face Tape', defaultPrice: 1.75 }] });
       if (path === '/products/preview') return reply({ data: { sku: 'DFT-PREVIEW', name: 'Tape preview' } });
@@ -39,6 +40,20 @@ test('product editors offer only plastic cores for tape, including cached older 
       await page.getByRole('combobox').nth(0).selectOption('Ribbon'); await page.getByRole('combobox').nth(1).selectOption('satin');
       await page.getByRole('button', { name: 'Next', exact: true }).click();
       assert.ok((await page.getByLabel('Variant', { exact: true }).locator('option').allTextContents()).includes('Paper Core'));
+      const choose = value => page.locator('select').filter({ has: page.locator('option[value="' + value + '"]') }).selectOption(value);
+      await choose('1 inch');
+      await choose('100yd Roll');
+      const next = page.getByRole('button', { name: 'Next', exact: true });
+      await next.click();
+      await page.getByText('Automatic · 13 rolls per carton').waitFor();
+      const volume = page.locator('input[step="any"]');
+      assert.equal(await volume.isEditable(), false);
+      assert.ok(Math.abs(Number(await volume.inputValue()) - 0.01651653 / 13) < 1e-12);
+      await page.getByRole('button', { name: 'Back', exact: true }).click();
+      await choose('150yd Bundle');
+      await next.click();
+      assert.equal(await volume.isEditable(), true);
+      assert.equal(await volume.inputValue(), '');
     }
   });
 });

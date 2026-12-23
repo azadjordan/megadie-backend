@@ -18,6 +18,7 @@ const shelf = new Schema({
   actual: [item],
   draft: [item],
   correctionCount: Number,
+  overCapacity: Boolean,
 }, { _id: false });
 const schema = new Schema({
   warehouse: { type: String, required: true },

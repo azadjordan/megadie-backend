@@ -1,3 +1,4 @@
+import { organizationLimit } from './ribbonStorage.js';
 import { availableShelf, tokenFor, warehouse } from './makeSpacePlanner.js';
 import { cbmEpsilon } from './transferSlotStock.js';
 
@@ -11,6 +12,7 @@ const compare = (a, b) => b.score - a.score || a.units - b.units ||
 function eligible(slot, jobId) {
   return slot && slot.store === warehouse && slot.unit !== 'FLOOR' && slot.isActive !== false &&
     availableShelf(slot, jobId) && Number.isFinite(slot.cbm) && slot.cbm > 0 && slot.items.length &&
+    Math.max(slot.occupied, slot.occupiedCbm ?? 0) <= slot.cbm + cbmEpsilon &&
     slot.items.every(item => item.productId && item.sku && item.quantity > 0 && item.unitCbm > 0);
 }
 
@@ -25,7 +27,8 @@ export function pairFitKey(source, target, from = snapshot(source), to = snapsho
 }
 
 function evaluate(source, target, failed, recent) {
-  const room = target.cbm - Math.max(target.occupied, target.occupiedCbm ?? 0);
+  const used = Math.max(target.occupied, target.occupiedCbm ?? 0);
+  const room = organizationLimit(target.cbm) - used;
   if (room <= 0) return null;
   const existing = new Set(target.items.map(row => row.productId));
   const matches = row => existing.has(row.productId);
@@ -55,14 +58,14 @@ function evaluate(source, target, failed, recent) {
   const same = source.unit === target.unit;
   const lines = source.items.length + target.items.length;
   const distance = same ? Math.abs(source.position - target.position) : null;
-  const projectedFill = Math.round(100 * (target.cbm - room + items.reduce((n, i) => n + volume(i), 0)) / target.cbm);
+  const projectedFill = Math.round(100 * (used + items.reduce((n, i) => n + volume(i), 0)) / target.cbm);
   // Both benefits matter. Extra varieties, handling, checks and walking cost
   // points, so a short consolidation can beat a long, difficult shelf clearing.
   // Lower priority only. A recently consolidated line can still be worth moving.
   const repeated = recent && items.some(item => recent.has(id(source) + ':' + item.productId));
   const score = (frees ? 56 : 0) + grouped * 40 - added * 12 - (repeated ? 28 : 0) - Math.max(0, varieties - 2) * 7 -
     lines - Math.min(30, units * 0.7) - (same ? Math.min(distance, 10) : 9) -
-    (units === 1 && !frees ? 14 : 0) - (projectedFill > 95 ? 5 : 0);
+    (units === 1 && !frees ? 14 : 0);
   const from = snapshot(source);
   const to = snapshot(target);
   const fitKey = pairFitKey(source, target, from, to);

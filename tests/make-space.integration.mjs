@@ -700,7 +700,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
 
     await Slot.updateMany({}, { $set: { isActive: false } });
     await seed('N', [2, 7]);
-    const { slots: [, widerDestination] } = await seed('O', [4, 6], [1, 8]);
+    const { slots: [, widerDestination] } = await seed('O', [3, 6], [1, 8]);
     await seed('R', [7, 7, 7]);
     const stagedWorker = await user('Staged', { isWorker: true });
     const { page: stagedPage } = await open(stagedWorker);

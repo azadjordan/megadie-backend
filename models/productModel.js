@@ -1,3 +1,4 @@
+import { ribbonCbm } from '../utils/ribbonStorage.js';
 import mongoose from "mongoose";
 import {
   PRODUCT_TYPES,
@@ -18,12 +19,15 @@ async function buildSkuForDoc(doc) {
   const Category = doc.model("Category");
   const cat = await Category.findById(doc.category)
     .select("key label productType")
+    .session(doc.$session())
     .lean();
 
   if (!cat) throw new Error("Invalid category");
 
   // mirror productType from Category
   doc.productType = cat.productType;
+  const volume = ribbonCbm(doc, cat);
+  if (volume !== null) doc.cbm = volume;
 
   // ---------- SKU PARTS (short codes) ----------
   const sku = buildSku(

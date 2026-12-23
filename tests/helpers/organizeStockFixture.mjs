@@ -33,7 +33,7 @@ export function fixture(t, { from = [5, 3], to = [16, 0] } = {}) {
   const products = ['UltraViolet', 'White'].map(color => ({ _id: oid(), color, productType: 'Ribbon', cbm: 0.001,
     name: color + ' Grosgrain 1 inch A+', sku: 'RIB|GRO|1-IN|' + color.toUpperCase() + '|028|A+|100YD-ROLL', packingUnit: '100yd Roll' }));
   const slots = ['E1-AE1', 'C5-AE1'].map((label, i) => ({ _id: oid(), store: 'AE1', isActive: true, label,
-    unit: label[0], position: Number(label[1]), cbm: i ? 0.022 : 0.012, occupiedCbm: (i ? to : from).reduce((n,q) => n+q,0)*0.001,
+    unit: label[0], position: Number(label[1]), cbm: i ? 0.025 : 0.012, occupiedCbm: (i ? to : from).reduce((n,q) => n+q,0)*0.001,
     async save() { return this; } }));
   const stock = [from, to].flatMap((quantities, i) => quantities.map((qty, k) => qty && new SlotItem({
     product: products[k]._id, slot: slots[i]._id, qty, cbm: qty * 0.001,

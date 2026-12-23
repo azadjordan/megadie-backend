@@ -23,7 +23,7 @@ export async function holdReturnSpace(slotId, product, quantity, session) {
   await lockSlotWrites([slotId], session);
   const slot = await Slot.findOneAndUpdate({
     _id: slotId, isActive: { $ne: false },
-    $expr: { $lte: [{ $add: [{ $ifNull: ['$occupiedCbm', 0] }, { $ifNull: ['$returnCapacityCbm', 0] }, volume] }, '$cbm'] },
+    $expr: { $lte: [{ $add: [{ $ifNull: ['$occupiedCbm', 0] }, { $ifNull: ['$returnCapacityCbm', 0] }, volume] }, { $add: ['$cbm', epsilon] }] },
   }, { $inc: { returnCapacityCbm: volume } }, { new: true, session });
   if (!slot) reject('Choose an active slot with enough recorded space for these items.');
   return { label: slot.label, volume };
