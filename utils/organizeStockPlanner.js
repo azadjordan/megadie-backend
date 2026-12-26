@@ -83,7 +83,13 @@ export function organizePair(shelves, sourceId, destinationId, { failedKeys = []
 }
 
 export function planOrganization(shelves, { failedKeys = [], skipped = [], recent } = {}) {
-  const occupied = shelves.filter(slot => eligible(slot));
+  // Only rank suggestions here. A change elsewhere in the warehouse must
+  // never change the token or eligibility of a move already being checked.
+  const standard = shelves.filter(s => s.store === warehouse && s.unit !== 'FLOOR' && s.isActive !== false);
+  const empty = standard.filter(s => !s.items.length && availableShelf(s) &&
+    Number.isFinite(s.cbm) && s.cbm > 0).length;
+  const cleanupWeight = standard.length && empty * 100 >= standard.length * 35 ? 25 : 18;
+  const occupied = standard.filter(slot => eligible(slot));
   const failed = new Set(failedKeys);
   const hidden = new Set(skipped);
   const candidates = [];
@@ -93,6 +99,10 @@ export function planOrganization(shelves, { failedKeys = [], skipped = [], recen
       if (source === target) continue;
       const route = evaluate(source, target, failed, recent);
       if (!route) continue;
+      // Reward exact consolidations only while the source exceeds six SKUs.
+      // Six is a scoring reference, never a limit on stored products.
+      const relief = Math.min(route.grouped, Math.max(0, source.items.length - 6));
+      route.score += cleanupWeight * relief;
       if (hidden.has(id(source)) || hidden.has(id(target))) dismissed = true;
       else candidates.push(route);
     }

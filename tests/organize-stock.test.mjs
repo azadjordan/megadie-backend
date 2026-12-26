@@ -215,3 +215,35 @@ test('independent missing source is corrected once and stops before destination'
   assert.deepEqual(f.movements.map(m => m.type), ['ADJUST_OUT']);
   assert.ok(f.slots.every(s => !s.slotInspection && !s.makeSpaceJob));
 });
+
+test('cleanup priority changes at 101 usable empties out of 288 without changing the accepted pair', () => {
+  const source = slot('A1', { Blue: 1, A: 8, B: 8, C: 8, D: 8, E: 8, F: 8 });
+  const target = slot('A2', { Blue: 4 });
+  const original = pair(source, target);
+  const empty = Array.from({ length: 101 }, (_, i) => slot('B' + i, {}));
+  const held = Array.from({ length: 185 }, (_, i) => slot('C' + i, {}, { blocked: true }));
+  const shelves = [source, target, ...empty, ...held, slot('F1', {}, { unit: 'FLOOR' }),
+    slot('X1', {}, { isActive: false }), slot('Y1', {}, { store: 'AE2' })];
+  const first = () => planOrganization(shelves).routes[0];
+  assert.equal(first().score, original.score + 25);
+  assert.equal(first().token, original.token);
+  for (const change of [{ blocked: true }, { slotInspection: 'held' }, { makeSpaceJob: 'moving' },
+    { invalid: true }, { cbm: 0 }]) {
+    empty[0] = slot('B0', {}, change);
+    shelves[2] = empty[0];
+    assert.equal(first().score, original.score + 18);
+    assert.equal(first().token, original.token);
+  }
+  assert.equal(planOrganization(shelves, { failedKeys: [original.steps[0].fitKey] }).routes.length, 0);
+  assert.equal(planOrganization(shelves, { skipped: ['A1'] }).routes.length, 0);
+});
+
+test('cleanup bonus is capped by excess varieties and never rewards introducing new ones', () => {
+  const source = slot('A1', { Blue: 1, Red: 1, A: 9, B: 9, C: 9, D: 9, E: 9 });
+  const target = slot('A2', { Blue: 4, Red: 4 });
+  const route = planOrganization([source, target]).routes[0];
+  assert.equal(route.grouped, 2);
+  assert.equal(route.score, pair(source, target).score + 18);
+  const simple = [slot('D1', { White: 2 }), slot('D2', { Red: 5 })];
+  assert.equal(planOrganization(simple).routes[0].score, pair(...simple).score);
+});
