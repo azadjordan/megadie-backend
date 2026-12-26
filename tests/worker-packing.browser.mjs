@@ -938,16 +938,16 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     const { page, state } = await fixture(t, { published: false, mobile: true });
     state.holdList = true;
     await page.goto(`${origin}/packing`);
-    await page.getByText("Loading your work…", { exact: true }).first().waitFor();
+    await page.getByText("Loading active orders…", { exact: true }).first().waitFor();
     assert.equal(await page.getByText("No orders need your action right now.", { exact: true }).count(), 0);
     state.holdList = false; state.finishList();
-    for (const name of ["Needs your action", "Waiting"]) await page.getByRole("heading", { name: new RegExp(name) }).waitFor();
+    await page.getByRole("link", { name: "Go to inventory" }).waitFor();
     await page.getByText("No orders need your action right now.", { exact: true }).waitFor();
-    await page.getByText("No orders waiting on someone else.", { exact: true }).waitFor();
+    assert.equal(await page.getByText(/^Waiting \(/).count(), 0);
     await page.screenshot({ path: "/Users/azad/Developer/megadie/output/worker-packing-refined-empty.png", fullPage: true });
     state.listFailed = true;
     await page.reload();
-    await page.getByText("Could not load your work. Try Refresh.", { exact: true }).waitFor();
+    await page.getByText("Could not load active orders. Try Refresh.", { exact: true }).waitFor();
     assert.equal(await page.getByText("No orders need your action right now.", { exact: true }).count(), 0);
   });
   await t.test("order cards show partial work and independently paginate the work queues", async t => {
@@ -966,7 +966,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await queue.getByRole("button", { name: "Previous", exact: true }).click();
     await queue.getByRole("article").filter({ has: page.getByRole("heading", { name: "Ahmed Trading 0", exact: true }) }).getByRole("link", { name: "Continue packing", exact: true }).waitFor();
     state.boardRows = [...state.boardRows.slice(0, 3), ...state.boardRows.slice(13)];
-    await page.getByRole("button", { name: "Refresh active work", exact: true }).click();
+    await page.getByRole("button", { name: "Refresh active orders", exact: true }).click();
     await page.getByRole("heading", { name: /^Needs your action.*4/, exact: false }).waitFor();
     await page.screenshot({ path: "/Users/azad/Developer/megadie/output/worker-packing-refined-home-desktop.png", fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });

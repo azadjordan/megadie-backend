@@ -1,6 +1,15 @@
 import StockReturn from '../models/stockReturnModel.js';
 import Slot from '../models/slotModel.js';
 
+export function invalidateCounts(ids, session) {
+  return Slot.updateMany({ _id: { $in: ids }, trustedCountAt: { $exists: true } },
+    { $unset: { trustedCountAt: 1 } }, { session, timestamps: false });
+}
+
+export function recentCount(at, now = Date.now()) {
+  return at instanceof Date && +at <= now && now - at < 72 * 3600000;
+}
+
 export class ReservationError extends Error {
   constructor(message, statusCode = 409, issues) {
     super(message);

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { MakeSpaceJob } from '../models/makeSpaceJobModel.js';
 import Slot from '../models/slotModel.js';
 import SlotItem from '../models/slotItemModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
@@ -25,12 +26,22 @@ export async function readBlockedShelfIds(ids, session = null) {
   return blocked;
 }
 
-export async function readMoveShelves(session = null, { organize = false, slotIds } = {}) {
+export async function readMoveShelves(session = null, { organize = false, slotIds, jobId } = {}) {
   const slots = await Slot.find(slotIds ? { ...shelfFilter, _id: { $in: slotIds } } : shelfFilter).sort({ unit: 1, position: 1 }).session(session).lean();
   const ids = slots.map(slot => slot._id);
   const rows = await SlotItem.find({ slot: { $in: ids } }).populate('product', 'name sku size packingUnit cbm productType' + (organize ? ' images color' : ''))
     .sort({ product: 1 }).session(session).lean();
   const blocked = await readBlockedShelfIds(ids, session);
+  if (organize) {
+    // A placement can be reported even after its original holds were released.
+    const issues = await MakeSpaceJob.find({ warehouse, state: 'issue' })
+      .select('source.id placements.destination.id originalSteps.destination.id').session(session).lean();
+    for (const job of issues) {
+      if (jobId && id(job) === jobId) continue;
+      blocked.add(id(job.source.id));
+      for (const stop of [...job.placements, ...job.originalSteps]) blocked.add(id(stop.destination.id));
+    }
+  }
   const bySlot = new Map();
   for (const row of rows) {
     const key = id(row.slot);

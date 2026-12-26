@@ -12,7 +12,7 @@ export function pairIds(job) {
 
 export async function currentPair(job, session, failedKeys = []) {
   const [from, to] = pairIds(job);
-  const shelves = await readMoveShelves(session, { organize: true, slotIds: [from, to] });
+  const shelves = await readMoveShelves(session, { organize: true, slotIds: [from, to], jobId: id(job) });
   const source = shelves.find(s => id(s) === from);
   const target = shelves.find(s => id(s) === to);
   const route = organizePair(shelves, from, to, { failedKeys, jobId: id(job) });
@@ -36,11 +36,12 @@ function sameTask(job, pair) {
     pair.route.steps[0].items.every(item => !wasPresent(job.destinationBefore, item) || wasPresent(pair.target.items, item));
 }
 
-export async function recheckPair(job, session, failedKeys) {
+export async function recheckPair(job, session, failedKeys, claimRoute) {
   const pair = await currentPair(job, session, failedKeys);
   if (!sameTask(job, pair)) return false;
   rememberPair(job, pair);
-  await beginMoveCheck(job, session);
+  await beginMoveCheck(job, session, true);
+  if (job.phase === 'ready') await claimRoute(job, pair.route, pair.shelves, session);
   job.state = 'active';
   return true;
 }
@@ -48,6 +49,7 @@ export async function recheckPair(job, session, failedKeys) {
 export async function processCheck(job, body, session, { claimRoute, closeJob, previousFailedKeys }) {
   if (job.staged && body.action === 'save_slot') {
     const projected = await saveMoveSlot(job, body, session);
+    if (job.destinationResult === 'pending') return;
     const failedKeys = await previousFailedKeys(session);
     const pair = await currentPair(job, session, failedKeys);
     if (!job.destinationResult) {
@@ -101,6 +103,7 @@ export async function verifyPlan(job, session) {
   if (!pair.route || pair.route.token !== job.planToken || pair.shelves.some(slot => id(slot.makeSpaceJob) !== id(job))) {
     fail('The protected shelves changed. Leave the stock in place and check the saved move.');
   }
+  return pair;
 }
 
 function counts(rows) {

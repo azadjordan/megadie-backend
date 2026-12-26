@@ -20,6 +20,7 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
     isWorker: true, isAdmin: false, approvalStatus: 'Approved' };
   const metadata = { sessionId: 'fixture-check-session', sessionExpiresAt: now + 1800000,
     sessionAbsoluteExpiresAt: now + 28800000, sessionServerTime: now };
+  let assigned = false;
   const empty = { data: [], pagination: { page: 1, total: 0, hasNext: false } };
   let job = null;
   const writes = [];
@@ -37,7 +38,7 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
     if (path === '/users/account/profile') return reply({ data: { ...profile, ...metadata } });
     if (path === '/users/session/activity') return reply({ data: metadata });
     if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
-    if (path === '/packing/my-work') return reply({ groups: { todo: empty, waiting: empty }, makeSpaceAvailable: false });
+    if (path === '/packing/my-work') return reply({ groups: { todo: assigned ? { ...empty, pagination: { ...empty.pagination, total: 1 } } : empty, waiting: empty }, makeSpaceAvailable: false });
     if (path === '/packing/check-slots' && method === 'GET') return reply({ data: {
       target: 8, todayCount: job?.state === 'completed' ? 2 : 0,
       options: [{ id: slotId, label: 'A1-AE1', checkedAt: null, products: 1, available: !job || job.state === 'completed' },
@@ -54,23 +55,16 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
     if (path === '/packing/check-slots/' + jobId && method === 'POST') {
       const body = request.postDataJSON();
       writes.push(body);
-      if (body.action === 'add_slot') {
-        const draft = body.sheets[0].items.map(item => ({ ...(item.productId === white.productId ? white : red), quantity: item.quantity, decision: item.decision }));
-        job = { ...job, version: 1, lastAttempt: body.requestId,
-          shelves: [{ ...job.shelves[0], draft }, { slotId: linkedSlotId, label: 'A2-AE1',
-            expected: [{ ...white, quantity: 2 }], actual: [], draft: [] }] };
-        return reply({ data: job });
-      }
       assert.equal(body.action, 'complete');
-      job = { ...job, state: 'completed', version: 2, lastAttempt: body.requestId,
-        shelves: [{ ...job.shelves[0], correctionCount: 2, actual: [white, red] },
-          { ...job.shelves[1], correctionCount: 1, actual: [{ ...white, quantity: 4 }] }] };
+      job = { ...job, state: 'completed', version: 1, lastAttempt: body.requestId,
+        shelves: [{ ...job.shelves[0], correctionCount: 2, actual: [{ ...white, quantity: 28 }, { ...red, quantity: 7 }] }] };
       return reply({ data: job });
     }
     unexpected.push(method + ' ' + path);
     return reply({ message: 'Unexpected request' }, 404);
   });
   const page = await context.newPage();
+  await page.clock.install();
   await page.goto(origin + '/packing/check-slots');
   await page.getByRole('button', { name: 'Check slot', exact: true }).click();
   page.setDefaultTimeout(5000);
@@ -79,7 +73,24 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   assert.equal(await input.inputValue(), '');
   assert.equal(await page.getByText('30', { exact: true }).count(), 0);
   await input.fill('3');
+  await page.clock.fastForward(200);
   assert.equal(await page.getByText('Are you sure?').count(), 0);
+  await input.fill('30');
+  await page.clock.fastForward(350);
+  assert.equal(await page.getByText('Checked', { exact: true }).count(), 0);
+  await page.clock.fastForward(160);
+  await page.getByText('Checked', { exact: true }).waitFor();
+  assert.ok(await input.evaluate(el => el === document.activeElement));
+  await input.fill('3');
+  assert.equal(await page.getByText('Checked', { exact: true }).count(), 0);
+  assigned = true;
+  await page.clock.fastForward(31000);
+  await page.locator('header [role=status]').filter({ hasText: 'Orders (1)' }).waitFor();
+  assert.equal(await page.locator('main').getByText(/Orders \(1\)|before switching/).count(), 0);
+  assert.equal(await input.inputValue(), '3');
+  assert.equal(new URL(page.url()).pathname, '/packing/check-slots/' + jobId);
+  await page.getByText('Are you sure?').waitFor();
+  assert.ok(await input.evaluate(el => el === document.activeElement));
   await input.fill('30');
   await input.press('Enter');
   await page.getByText('Checked', { exact: true }).waitFor();
@@ -97,6 +108,8 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   await input.fill('28');
   await input.press('Enter');
   await page.getByRole('button', { name: /Confirm 28 for/ }).click();
+  await page.getByText(white.sku, {exact:true}).waitFor();
+  assert.equal(await input.inputValue(), '28');
   await page.getByRole('button', { name: 'Add product', exact: true }).click();
   const productPicker = page.getByRole('dialog', { name: 'Add product' });
   await productPicker.getByRole('textbox', { name: 'Search for a product' }).fill('Red');
@@ -106,24 +119,15 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   await added.press('Enter');
   await page.getByRole('button', { name: /Confirm 7 for/ }).click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-  await page.getByRole('button', { name: 'Check another slot', exact: true }).click();
-  const slots = page.getByRole('dialog', { name: 'Find a slot' });
-  await slots.getByRole('button', { name: 'Select', exact: true }).click();
-  await page.getByRole('dialog').waitFor({state:'hidden'});
-  await page.waitForFunction(() => document.querySelector('input[aria-label*="White"]')?.value === '28');
+  assert.equal(await page.getByRole('button', { name: /another slot/i }).count(), 0);
   await next.click();
-  await page.getByRole('heading', { name: 'Check A2', exact: true }).waitFor();
-  await input.fill('4');
-  await input.press('Enter');
-  await page.getByRole('button', { name: /Confirm 4 for/ }).click();
-  await next.click();
-  await page.getByText('A1-AE1, A2-AE1 checked successfully').waitFor();
-  assert.equal(writes.length, 2);
-  assert.deepEqual(writes[1].sheets[0].items, [
-    { productId: white.productId, sku: white.sku, quantity: 28, decision: 'confirmed' },
+  await page.getByText('A1-AE1 checked successfully').waitFor();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].sheets.length, 1);
+  assert.deepEqual(writes[0].sheets[0].items, [
     { productId: red.productId, sku: red.sku, quantity: 7, decision: 'confirmed' },
+    { productId: white.productId, sku: white.sku, quantity: 28, decision: 'confirmed' },
   ]);
-  assert.deepEqual(writes[1].sheets[1].items, [{ productId: white.productId, sku: white.sku, quantity: 4, decision: 'confirmed' }]);
   assert.deepEqual(unexpected, []);
 });
 

@@ -346,7 +346,9 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
   });
   await t.test("partial picking and a location replacement preserve physical progress without deducting stock", async () => {
     const f = await fixture(); expectOK(await send(f));
+    await Slot.updateOne({ _id: f.slots[0]._id }, { $set: { trustedCountAt: new Date() } });
     expectOK(await action(f, "problem", { allocationId: f.allocationId, pickedQty: 6, note: "Only six here" }));
+    assert.equal((await Slot.findById(f.slots[0]._id).select('+trustedCountAt')).trustedCountAt, undefined);
     expectOK(await action(f, "replace", { allocationId: f.allocationId, slotId: String(f.slots[1]._id), qty: 4 }));
     const rows = await OrderAllocation.find({ order: f.order._id }).sort({ qty: -1 }).lean();
     assert.deepEqual(rows.map(row => [row.qty, row.pickedQty]), [[6, 6], [4, 0]]);
@@ -507,15 +509,20 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
   });
   await t.test("deducted packing stock restores once after confirmed deletion", async () => {
     const f = await fixture(); expectOK(await send(f));
+    const counted = new Date(Date.now() - 24 * 3600000);
+    const countAt = async () => (await Slot.findById(f.slots[0]._id).select('+trustedCountAt')).trustedCountAt;
+    await Slot.updateOne({ _id: f.slots[0]._id }, { $set: { trustedCountAt: counted } });
     expectOK(await action(f, "pick", { allocationId: f.allocationId, pickedQty: 10 }));
     expectOK(await action(f, "packed"));
     await Order.updateOne({ _id: f.order._id }, { $set: { invoice: new mongoose.Types.ObjectId() } });
     expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 10);
+    assert.deepEqual(await countAt(), counted);
     const preview = (await api(`/orders/${f.order._id}/delete-preview`)).body.data;
     const body = { confirmedPhysicalReturn: true, expectedRevision: preview.order.version };
     expectOK(await api(`/orders/${f.order._id}`, { method: "DELETE", body }));
+    assert.equal(await countAt(), undefined);
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 20);
     assert.equal((await api(`/orders/${f.order._id}`, { method: "DELETE", body })).status, 404);
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 20);

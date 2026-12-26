@@ -18,6 +18,7 @@ const shelf = new Schema({
   expected: [item],
   actual: [item],
   draft: [item],
+  observedAt: Date,
   correctionCount: Number,
   overCapacity: Boolean,
 }, { _id: false });

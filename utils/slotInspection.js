@@ -6,7 +6,7 @@ import User from '../models/userModel.js';
 import SlotInspection from '../models/slotInspectionModel.js';
 import { MakeSpaceJob } from '../models/makeSpaceJobModel.js';
 import { transaction } from './orderReservations.js';
-import { lockSlotWrites, ReservationError, slotHeld } from './slotWriteGuard.js';
+import { recentCount, invalidateCounts, lockSlotWrites, ReservationError, slotHeld } from './slotWriteGuard.js';
 import { readBlockedShelfIds, shelfFilter, tokenFor, warehouse } from './makeSpacePlanner.js';
 import { setSlotOccupancy } from './slotOccupancy.js';
 import { logInventoryMovement } from './inventoryMovement.js';
@@ -254,6 +254,13 @@ async function saveCounts(inspection, worker, body, session) {
   }
   inspection.state = 'completed';
   inspection.completedAt = new Date();
+  // Only a committed physical count establishes trust. Never renew it on a transfer.
+  if (inspection.manualCounts) {
+    for (const shelf of inspection.shelves) {
+      await Slot.updateMany({ _id: { $in: [shelf.slotId] }, slotInspection: inspection._id },
+        { $set: { trustedCountAt: shelf.observedAt || inspection.completedAt } }, { session, timestamps: false });
+    }
+  } else await invalidateCounts(ids, session);
   inspection.identificationSlots = [];
   await releaseShelves(inspection, [], session);
 }
@@ -312,12 +319,27 @@ async function linkShelf(inspection, body, session) {
 
 // Run inside the move transaction. Only the owning job can release these
 // holds or hand them off to a placement. Older jobs check the destination first.
-export async function beginMoveCheck(job, session) {
+export async function beginMoveCheck(job, session, reuse = false) {
   const ids = [job.steps[0].destination.id, job.source.id];
   if (job.staged) {
     ids.reverse();
     job.sourceInspection = job.sourceResult = job.destinationResult = undefined;
     job.reconcileOnly = false;
+    job.sourceCountAt = job.destinationCountAt = job.inspection = undefined;
+    if (reuse) {
+      const slots = await Slot.find({ _id: { $in: ids } }).select('+trustedCountAt').session(session).lean();
+      const [from, to] = ids.map(key => slots.find(s => id(s) === id(key))?.trustedCountAt);
+      if (recentCount(from)) {
+        job.sourceCountAt = from;
+        job.sourceResult = 'recent';
+      }
+      if (recentCount(to)) job.destinationCountAt = to;
+      if (job.sourceCountAt && job.destinationCountAt) {
+        job.destinationResult = 'recent';
+        job.phase = 'ready';
+        return;
+      }
+    } else await invalidateCounts(ids, session);
   }
   const inspection = new SlotInspection({ manualCounts: true, warehouse, worker: job.worker, workerName: job.workerName,
     organizeJob: job._id, startKey: 'organize-' + job._id + '-' + job.version, startSlot: ids[0] });
@@ -333,6 +355,11 @@ export async function changeMoveCheck(job, body, session) {
   if (!inspection) fail('This check changed. Reload the current move.');
   if (job.staged) {
     await verifyHeldPair(job, inspection, session);
+    if (body.action === 'recheck' && job.sourceResult === 'recent' && !inspection.identificationSlots.length) {
+      await invalidateCounts(inspection.heldSlots, session);
+      job.sourceResult = job.sourceCountAt = undefined;
+      return 'checking';
+    }
     if (!['pause', 'close', 'add_slot'].includes(body.action)) fail('Save the current slot before continuing.');
     const input = stagedSheets(job, inspection, body.sheets, true);
     if (body.action === 'add_slot') {
@@ -554,7 +581,7 @@ function stagedSheets(job, inspection, input, optional = false) {
   const [source, destination] = inspection.shelves;
   return job.sourceResult
     ? [{ slotId: source.slotId, items: source.draft }, input[0]]
-    : [input[0], { slotId: destination.slotId, items: [] }];
+    : [input[0], { slotId: destination.slotId, items: destination.draft }];
 }
 
 export async function saveMoveSlot(job, body, session) {
@@ -567,6 +594,35 @@ export async function saveMoveSlot(job, body, session) {
   const items = body.sheets[0].items;
   if (!Array.isArray(items)) fail('Enter the counted products.', 400);
   const corrected = items.some(row => row?.decision === 'confirmed');
+  if (job.sourceResult === 'recent') {
+    const destination = inspection.shelves[1];
+    validateCountRows(destination.expected, items, { manual: true });
+    if (corrected || !recentCount(job.sourceCountAt)) {
+      // Keep the destination observation private until we can reconcile both.
+      destination.observedAt = new Date();
+      await saveDrafts(inspection, sheets, session);
+      inspection.identificationSlots = inspection.heldSlots.slice();
+      inspection.version++;
+      await inspection.save({ session });
+      job.sourceCountAt = job.sourceResult = undefined;
+      job.destinationResult = 'pending';
+      return;
+    }
+    inspection.shelves = [destination];
+    await saveCounts(inspection, worker, body, session);
+    job.destinationResult = 'checked';
+    inspection.version++;
+    await inspection.save({ session });
+    return;
+  }
+  if (job.destinationResult === 'pending') {
+    await saveCounts(inspection, worker, { ...body, sheets }, session);
+    job.sourceResult = corrected ? 'corrected' : 'checked';
+    job.destinationResult = inspection.shelves[1].correctionCount ? 'corrected' : 'checked';
+    inspection.version++;
+    await inspection.save({ session });
+    return;
+  }
   if (job.sourceResult) {
     await saveCounts(inspection, worker, { ...body, sheets }, session);
     job.destinationResult = corrected ? 'corrected' : 'checked';
@@ -582,10 +638,12 @@ export async function saveMoveSlot(job, body, session) {
   const before = new Map(source.expected.map(row => [id(row.productId), row.quantity]));
   const linked = [...counts].some(([key, row]) => row.decision === 'confirmed' &&
     (other.has(key) || row.quantity > (before.get(key) || 0)));
+  if (corrected || !recentCount(job.destinationCountAt)) job.destinationCountAt = undefined;
   job.sourceInspection = inspection._id;
   if (linked) {
     // A roll found here might still be recorded in the other slot. Persist
     // the observation, but never publish a one-sided increase to availability.
+    source.observedAt = new Date();
     const products = await actualProducts([{ counts }], session);
     await saveDrafts(inspection, sheets, session);
     inspection.identificationSlots = inspection.heldSlots.slice();
@@ -605,6 +663,10 @@ export async function saveMoveSlot(job, body, session) {
   inspection.version++;
   await inspection.save({ session });
   job.sourceResult = corrected ? 'corrected' : 'checked';
+  if (job.destinationCountAt) {
+    job.destinationResult = 'recent';
+    return;
+  }
   const next = new SlotInspection({ manualCounts: true, warehouse, worker: job.worker, workerName: job.workerName,
     organizeJob: job._id, startKey: 'destination-' + job._id + '-' + job.version, startSlot: destination.slotId });
   const [baseline, target] = await claimShelves(next, [source.slotId, destination.slotId], session);

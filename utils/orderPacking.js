@@ -21,7 +21,7 @@ import { activePackingHelp, resolvePackingHelp } from "./packingHelpState.js";
 import { getWorkerWorkOrder, packingHandoffSummary, preserveWorkerWork, recordWorkerWork, voidWorkerWork } from './workerWork.js';
 import { completionEvidence, findCompletedEvidence, saveCompletionEvidence } from './workerEvidence.js';
 import { workerEvidenceEnabled } from './workerEvidenceStorage.js';
-import { slotHeld, lockSlotWrites } from './slotWriteGuard.js';
+import { invalidateCounts, slotHeld, lockSlotWrites } from './slotWriteGuard.js';
 
 const validId = value => typeof value === "string" && mongoose.isValidObjectId(value);
 const active = { $or: [{ status: "Reserved" }, { status: { $exists: false } }] };
@@ -300,6 +300,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
         if (action === "correct" && (confirmedReturn !== true || pickedQty > before)) throw new ReservationError("Correction requires a returned/never removed quantity confirmation.", 400);
         const cleanNote = noteText(note);
         row.pickedQty = pickedQty; row.pickedBy = current._id; row.pickedAt = new Date();
+        if (action === "correct" || (action === "problem" && pickedQty < row.qty)) await invalidateCounts([row.slot], session);
         if (action === "problem") {
           row.pickProblem = pickedQty < row.qty;
           if (row.pickProblem) {

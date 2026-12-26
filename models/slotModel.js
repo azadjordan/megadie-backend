@@ -50,6 +50,7 @@ const slotSchema = new mongoose.Schema(
     returnCapacityCbm: { type: Number, min: 0, default: 0 },
     makeSpaceJob: { type: mongoose.Schema.Types.ObjectId, ref: 'MakeSpaceJob' },
     slotInspection: { type: mongoose.Schema.Types.ObjectId, ref: 'SlotInspection' },
+    trustedCountAt: { type: Date, select: false },
     inventoryRevision: { type: Number, select: false },
     isActive: {
       type: Boolean,

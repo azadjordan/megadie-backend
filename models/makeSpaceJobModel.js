@@ -20,6 +20,8 @@ const jobSchema = new Schema({
   phase: { type: String, enum: ['checking', 'ready', 'moving', 'verify', 'done'] },
   staged: Boolean,
   sourceInspection: objectId,
+  sourceCountAt: Date,
+  destinationCountAt: Date,
   sourceResult: String,
   destinationResult: String,
   reconcileOnly: Boolean,

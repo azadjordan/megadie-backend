@@ -11,7 +11,7 @@ import User from '../models/userModel.js';
 import { InventoryDay, MakeSpaceJob, MakeSpaceCheck } from '../models/makeSpaceJobModel.js';
 import SlotInspection from '../models/slotInspectionModel.js';
 import { transaction } from './orderReservations.js';
-import { lockSlotWrites, ReservationError } from './slotWriteGuard.js';
+import { recentCount, invalidateCounts, lockSlotWrites, ReservationError } from './slotWriteGuard.js';
 import { availableShelf, fillCeiling, findMoveRoutes, readBlockedShelfIds, readMoveShelves, shelfFilter, tokenFor, warehouse } from './makeSpacePlanner.js';
 import { cbmEpsilon, transferSlotStock } from './transferSlotStock.js';
 import { logInventoryMovement } from './inventoryMovement.js';
@@ -53,6 +53,7 @@ function view(job) {
   const data = job.toObject ? job.toObject() : job;
   return {
     id: id(data), warehouse: data.warehouse, workerName: data.workerName, source: data.source, state: data.state,
+    sourceCountAt: data.sourceCountAt, destinationCountAt: data.destinationCountAt,
     staged: data.staged, sourceResult: data.sourceResult, destinationResult: data.destinationResult,
     reconcileOnly: data.reconcileOnly, phase: data.phase, inspection: data.inspection,
     ...(data.phase && data.state === 'active' ? { sourceBefore: data.sourceBefore, destinationBefore: data.destinationBefore } : {}),
@@ -222,7 +223,8 @@ export async function startMove(actor, body) {
     const job = new MakeSpaceJob({ warehouse, worker: current._id, workerName: current.name,
       staged: body.checkVersion === 2, source: route.source, startKey: key, startToken: route.token, originalSteps: route.steps });
     rememberPair(job, { route, source: shelves.find(s => id(s) === sourceId), target: shelves.find(s => id(s) === destinationId) });
-    await beginMoveCheck(job, session);
+    await beginMoveCheck(job, session, true);
+    if (job.phase === 'ready') await claimRoute(job, route, shelves, session);
     await job.save({ session });
     return view(job);
   });
@@ -250,7 +252,7 @@ export async function getMove(actor, key) {
     return { ...view(job), check: check && (detail ? { id: id(check), ...check } :
       { state: check.state, count: check.shelves.length }) };
   }
-  const next = job.state === 'paused' && job.steps.length ? await resumePlan(job) : null;
+  const next = !job.phase && job.state === 'paused' && job.steps.length ? await resumePlan(job) : null;
   return { ...view(job), resume: next };
 }
 
@@ -326,6 +328,7 @@ async function placeStock(job, actor, body, session) {
     maximumCbm: job.phase ? organizationLimit(destination.cbm) : destination.cbm * fillCeiling, meta: { makeSpaceJob: job._id, attemptId: body.requestId } });
   job.placements.push({ destination: step.destination, items: placed, at: new Date(), actor: actor._id, attemptId: body.requestId });
   if (job.phase) {
+    if (!complete) await invalidateCounts(pairIds(job), session);
     job.partial = !complete;
     job.phase = 'verify';
     if (job.staged) await verifiedResult(job, session);
@@ -382,7 +385,7 @@ async function organizeAction(job, worker, action, body, session) {
     if (await SlotInspection.exists({ worker: worker._id, warehouse, state: 'checking' }).session(session)) {
       fail('Finish or pause your other inspection first.');
     }
-    const resumed = await recheckPair(job, session, await previousFailedKeys(session));
+    const resumed = await recheckPair(job, session, await previousFailedKeys(session), claimRoute);
     if (!resumed) fail('This pair is no longer available. Finish any pending checks or close the task.');
     return;
   }
@@ -397,7 +400,18 @@ async function organizeAction(job, worker, action, body, session) {
   if (job.phase === 'ready' && action === 'begin') {
     if (!job.staged) verified(body);
     await verifyClaims(job, pairIds(job), session);
-    await verifyPlan(job, session);
+    const pair = await verifyPlan(job, session);
+    if (job.sourceCountAt || job.destinationCountAt) {
+      const slots = await Slot.find({ _id: { $in: pairIds(job) } }).select('+trustedCountAt').session(session).lean();
+      const expired = [job.sourceCountAt, job.destinationCountAt].some((at, i) => at &&
+        (!recentCount(at) || +slots.find(s => id(s) === pairIds(job)[i])?.trustedCountAt !== +at));
+      if (expired) {
+        await releaseSlots(job, session);
+        await beginMoveCheck(job, session, true);
+        if (job.phase === 'ready') await claimRoute(job, pair.route, pair.shelves, session);
+        return;
+      }
+    }
     job.phase = 'moving';
     return;
   }
@@ -454,6 +468,8 @@ async function changeActiveMove(job, worker, action, body, session) {
       fail('Choose the saved placement to report.', 400);
     }
     job.issue = { kind: body.kind, note, at: new Date(), previousState: job.state, placementIndex };
+    await invalidateCounts([job.source.id, ...job.originalSteps.map(s => s.destination.id),
+      ...job.placements.map(p => p.destination.id)], session);
     job.state = 'issue';
     return;
   }
@@ -684,4 +700,20 @@ export async function adminMoves(query) {
   } }))];
   return { enabled: makeSpaceEnabled(), open: open.filter(job => !unattended.includes(job)).map(view), issues: reported, history: history.map(view), checks,
     workers, day, groupedToday: stats?.grouped ?? 0, emptyNow: empty[0]?.slots || 0, slotsFreedToday };
+}
+
+// Dashboard links only. Never send shelf contents or compute suggestions here.
+export async function workerInventoryResume(worker) {
+  const [move, inspection] = await Promise.all([
+    MakeSpaceJob.findOne({ warehouse, worker, state: { $in: liveStates } })
+      .select('state phase source.label steps.destination.label originalSteps.destination.label').sort({ updatedAt: -1 }).lean(),
+    SlotInspection.findOne({ warehouse, worker, organizeJob: null, state: { $in: ['checking', 'pending'] } })
+      .select('state shelves.label').sort({ state: 1, updatedAt: -1 }).lean(),
+  ]);
+  if (!move && !inspection) return undefined;
+  return {
+    move: move && { id: id(move), state: move.state, phase: move.phase, source: move.source.label,
+      destination: (move.phase ? move.originalSteps[0] : move.steps[0])?.destination.label },
+    inspection: inspection && { id: id(inspection), state: inspection.state, label: inspection.shelves[0]?.label },
+  };
 }

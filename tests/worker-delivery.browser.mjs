@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-const origin = 'http://localhost:5173', orderId = '100000000000000000000001', workerId = '200000000000000000000001', otherId = '200000000000000000000002';
+const origin = process.env.PACKING_TEST_ORIGIN || 'http://localhost:5173', orderId = '100000000000000000000001', workerId = '200000000000000000000001', otherId = '200000000000000000000002';
 const metadata = () => ({ sessionId: 'worker-delivery-ui', sessionExpiresAt: Date.now() + 1800000, sessionAbsoluteExpiresAt: Date.now() + 28800000, sessionServerTime: Date.now() });
 
 test('worker delivery browser flow', { timeout: 120000 }, async t => {
@@ -25,6 +25,16 @@ test('worker delivery browser flow', { timeout: 120000 }, async t => {
       if (path === '/users/account/profile') return reply({ data: { _id: workerId, name: 'Omar', isWorker: !admin, isAdmin: admin, approvalStatus: 'Approved', ...metadata() } });
       if (path === '/users/session/activity') return reply({ data: metadata() });
       if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
+      if (admin && path === '/packing/evidence/history' && method === 'GET') {
+        return reply({ data: { orderNumber: state.task.orderNumber, events: [] } });
+      }
+      if (admin && path === '/orders/' + orderId && method === 'GET') {
+        return reply({ data: { _id: orderId, orderNumber: state.task.orderNumber, status: state.task.status,
+          user: { name: state.task.customerName }, packedAt: state.task.packedAt, allocationStatus: 'Allocated' } });
+      }
+      if (admin && path === '/orders/' + orderId + '/movement' && method === 'GET') {
+        return reply({ data: { ...state.task, history: [], deliveryWorker: state.task.worker } });
+      }
       if (path === '/packing/my-work') {
         const card = { ...state.task, kind: 'delivery', group: state.task.canDepart || state.task.canDeliver ? 'todo' : 'waiting', nextAction: state.task.canDeliver ? 'delivered' : state.task.canDepart ? 'departed' : null, message: state.task.readyReason || 'Ready for delivery.', totalItems: 1, totalUnits: 10 };
         return reply({ groups: Object.fromEntries(['todo', 'waiting'].map(key => { const data = !state.denied && state.task.status === 'Shipping' && card.group === key ? [card] : []; return [key, { data, pagination: { page: 1, total: data.length, hasNext: false } }]; })) });
@@ -33,7 +43,7 @@ test('worker delivery browser flow', { timeout: 120000 }, async t => {
       if (path === '/packing/deliveries') return reply({ data: state.denied || state.task.status !== 'Shipping' ? [] : [state.task], pagination: { page: 1, total: state.denied || state.task.status !== 'Shipping' ? 0 : 1, hasNext: false } });
       if (path === `/packing/deliveries/${orderId}`) return state.denied ? reply({ message: 'Reassigned' }, 403) : reply({ data: state.task });
       if (path === `/packing/deliveries/${orderId}/workers`) return reply({ data: [{ _id: workerId, name: 'Omar' }, { _id: otherId, name: 'Ahmed' }] });
-      if (path === `/packing/deliveries/${orderId}/assignment` || path === `/packing/deliveries/${orderId}/movement`) {
+      if ((admin && path === '/orders/' + orderId + '/movement' && method === 'POST') || path === `/packing/deliveries/${orderId}/assignment` || path === `/packing/deliveries/${orderId}/movement`) {
         const body = req.postDataJSON(); state.writes.push(body);
         if (state.fail) { state.fail = false; state.task.version++; return reply({ message: 'Order changed. Reload and review.' }, 409); }
         assert.equal(body.expectedRevision, state.task.version);
@@ -98,11 +108,19 @@ test('worker delivery browser flow', { timeout: 120000 }, async t => {
     await page.reload(); await page.getByText('No location saved.', { exact: false }).waitFor();
     assert.equal(await page.getByRole('link', { name: /Get directions|Open map/ }).count(), 0);
   });
+  async function adminAction(page, name) {
+    await page.getByRole('button', { name: 'Delivery', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Delivery', exact: true });
+    await dialog.getByText('More delivery actions', { exact: true }).click();
+    await dialog.getByRole('button', { name, exact: true }).click();
+    return dialog;
+  }
   await t.test('admins can change delivery responsibility without recording departure', async t => {
     const { page, state } = await fixture(t, { admin: true }); await page.goto(origin + '/packing/deliveries/' + orderId);
-    await page.getByRole('button', { name: 'Change delivery worker' }).click();
-    const dialog = page.getByRole('dialog'); await dialog.getByLabel('Delivery worker', { exact: true }).selectOption(otherId);
-    await dialog.getByRole('button', { name: 'Save delivery assignment' }).click(); await dialog.waitFor({ state: 'hidden' });
+    const dialog = await adminAction(page, 'Delivery worker'); await dialog.getByLabel('Delivery worker', { exact: true }).selectOption(otherId);
+    await dialog.getByRole('button', { name: 'Save delivery assignment' }).click();
+    await dialog.getByLabel('Delivery worker', { exact: true }).waitFor({ state: 'hidden' });
+    await dialog.getByRole('button', { name: 'Close' }).click();
     await page.getByText('Carton ABC123 · Delivery: Ahmed', { exact: true }).waitFor();
     assert.equal(state.task.deliveryState, 'ready'); assert.equal(state.writes[0].action, undefined);
   });
@@ -160,7 +178,7 @@ test('worker delivery browser flow', { timeout: 120000 }, async t => {
   });
   await t.test('admins recover a lost reassignment response without repeating the assignment', async t => {
     const { page, state } = await fixture(t, { admin: true }); state.lost = true; await page.goto(origin + '/packing/deliveries/' + orderId);
-    await page.getByRole('button', { name: 'Change delivery worker' }).click(); const dialog = page.getByRole('dialog');
+    const dialog = await adminAction(page, 'Delivery worker');
     await dialog.getByLabel('Delivery worker', { exact: true }).selectOption(otherId); await dialog.getByRole('button', { name: 'Save delivery assignment' }).click();
     await dialog.getByRole('button', { name: 'Check latest assignment' }).click();
     await dialog.getByText('Current delivery worker: Ahmed', { exact: true }).waitFor();
@@ -168,10 +186,10 @@ test('worker delivery browser flow', { timeout: 120000 }, async t => {
   });
   await t.test('admin corrections require a reason and acknowledgement, while workers have no correction control', async t => {
     const { page, state } = await fixture(t, { admin: true }); Object.assign(state.task, { status: 'Delivered', deliveryState: 'delivered', canDepart: false, canAssign: false, canCorrect: true });
-    await page.goto(origin + '/packing/deliveries/' + orderId); await page.getByText('More', { exact: true }).click();
-    await page.getByRole('button', { name: 'Correct recorded status', exact: true }).click(); const dialog = page.getByRole('dialog');
-    const confirm = dialog.getByRole('button', { name: 'Correct recorded status', exact: true }); assert.equal(await confirm.isDisabled(), true);
-    await dialog.getByLabel('Reason', { exact: true }).fill('Customer receipt recorded by mistake'); await dialog.getByRole('checkbox').check(); await confirm.click(); await dialog.waitFor({ state: 'hidden' });
+    await page.goto(origin + '/packing/deliveries/' + orderId);
+    const dialog = await adminAction(page, 'Correct recorded status');
+    const confirm = dialog.getByRole('button', { name: 'Save correction', exact: true }); assert.equal(await confirm.isDisabled(), true);
+    await dialog.getByLabel('Reason', { exact: true }).fill('Customer receipt recorded by mistake'); await dialog.getByRole('checkbox').check(); await confirm.click(); await confirm.waitFor({ state: 'hidden' });
     assert.equal(state.writes[0].confirmedCorrection, true); assert.ok(state.writes[0].note);
   });
   await t.test('offline disables writes and empty deliveries are explicit', async t => {
