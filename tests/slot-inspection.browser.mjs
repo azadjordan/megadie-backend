@@ -55,7 +55,7 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
       const body = request.postDataJSON();
       writes.push(body);
       if (body.action === 'add_slot') {
-        const draft = body.sheets[0].items.map(item => ({ ...(item.productId === white.productId ? white : red), quantity: item.quantity }));
+        const draft = body.sheets[0].items.map(item => ({ ...(item.productId === white.productId ? white : red), quantity: item.quantity, decision: item.decision }));
         job = { ...job, version: 1, lastAttempt: body.requestId,
           shelves: [{ ...job.shelves[0], draft }, { slotId: linkedSlotId, label: 'A2-AE1',
             expected: [{ ...white, quantity: 2 }], actual: [], draft: [] }] };
@@ -73,37 +73,57 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   const page = await context.newPage();
   await page.goto(origin + '/packing/check-slots');
   await page.getByRole('button', { name: 'Check slot', exact: true }).click();
-  await page.getByRole('button', { name: 'Correct contents', exact: true }).click();
-  await page.getByRole('spinbutton', { name: 'Actual quantity for White Grosgrain 1 inch A+' }).fill('28');
+  page.setDefaultTimeout(5000);
+  const input = page.getByLabel(/Actual quantity for White/);
+  const next = page.getByRole('button', { name: 'Next', exact: true });
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await page.getByText('30', { exact: true }).count(), 0);
+  await input.fill('3');
+  assert.equal(await page.getByText('Are you sure?').count(), 0);
+  await input.fill('30');
+  await input.press('Enter');
+  await page.getByText('Checked', { exact: true }).waitFor();
+  await input.fill('0');
+  await input.press('Enter');
+  await page.getByText('Are you sure?').waitFor();
+  assert.ok(await next.isDisabled());
+  await page.getByRole('button', { name: /Recount White/ }).click();
+  assert.equal(await input.inputValue(), '');
+  await input.fill('28');
+  await input.press('Enter');
+  await page.getByRole('button', { name: /Confirm 28 for/ }).click();
+  await input.fill('29');
+  assert.ok(await next.isDisabled());
+  await input.fill('28');
+  await input.press('Enter');
+  await page.getByRole('button', { name: /Confirm 28 for/ }).click();
   await page.getByRole('button', { name: 'Add product', exact: true }).click();
   const productPicker = page.getByRole('dialog', { name: 'Add product' });
   await productPicker.getByRole('textbox', { name: 'Search for a product' }).fill('Red');
   await productPicker.getByRole('button', { name: /Red Grosgrain/ }).click();
-  await productPicker.getByRole('spinbutton').fill('7');
-  await productPicker.getByRole('button', { name: 'Add to slot' }).click();
+  const added = page.getByLabel(/Actual quantity for Red/);
+  await added.fill('7');
+  await added.press('Enter');
+  await page.getByRole('button', { name: /Confirm 7 for/ }).click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.getByRole('button', { name: 'Check another slot', exact: true }).click();
   const slots = page.getByRole('dialog', { name: 'Find a slot' });
   await slots.getByRole('button', { name: 'Select', exact: true }).click();
-  await page.getByRole('heading', { name: 'A2-AE1', exact: true }).waitFor();
-  const first = page.locator('section').filter({ has: page.getByRole('heading', { name: 'A1-AE1', exact: true }) });
-  const second = page.locator('section').filter({ has: page.getByRole('heading', { name: 'A2-AE1', exact: true }) });
-  assert.equal(await first.getByRole('spinbutton', { name: 'Actual quantity for White Grosgrain 1 inch A+' }).inputValue(), '28');
-  await first.getByRole('button', { name: 'Confirm contents', exact: true }).click();
-  await second.getByRole('button', { name: 'Correct contents', exact: true }).click();
-  await second.getByRole('spinbutton', { name: 'Actual quantity for White Grosgrain 1 inch A+' }).fill('4');
-  await second.getByRole('button', { name: 'Confirm contents', exact: true }).click();
-  const review = page.getByRole('dialog', { name: 'Review corrections' });
-  await review.getByText('30 → 28').waitFor();
-  await review.getByText('0 → 7').waitFor();
-  await review.getByRole('button', { name: 'Save corrections' }).click();
+  await page.getByRole('dialog').waitFor({state:'hidden'});
+  await page.waitForFunction(() => document.querySelector('input[aria-label*="White"]')?.value === '28');
+  await next.click();
+  await page.getByRole('heading', { name: 'Check A2', exact: true }).waitFor();
+  await input.fill('4');
+  await input.press('Enter');
+  await page.getByRole('button', { name: /Confirm 4 for/ }).click();
+  await next.click();
   await page.getByText('A1-AE1, A2-AE1 checked successfully').waitFor();
   assert.equal(writes.length, 2);
   assert.deepEqual(writes[1].sheets[0].items, [
-    { productId: white.productId, sku: white.sku, quantity: 28 },
-    { productId: red.productId, sku: red.sku, quantity: 7 },
+    { productId: white.productId, sku: white.sku, quantity: 28, decision: 'confirmed' },
+    { productId: red.productId, sku: red.sku, quantity: 7, decision: 'confirmed' },
   ]);
-  assert.deepEqual(writes[1].sheets[1].items, [{ productId: white.productId, sku: white.sku, quantity: 4 }]);
+  assert.deepEqual(writes[1].sheets[1].items, [{ productId: white.productId, sku: white.sku, quantity: 4, decision: 'confirmed' }]);
   assert.deepEqual(unexpected, []);
 });
 

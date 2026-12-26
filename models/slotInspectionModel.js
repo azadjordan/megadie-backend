@@ -10,6 +10,7 @@ const item = new Schema({
   unit: String,
   image: String,
   quantity: Number,
+  decision: String,
 }, { _id: false });
 const shelf = new Schema({
   slotId: { type: objectId, ref: 'Slot', required: true },
@@ -26,6 +27,7 @@ const schema = new Schema({
   workerName: String,
   organizeJob: { type: objectId, ref: 'MakeSpaceJob' },
   startKey: String,
+  manualCounts: Boolean,
   startSlot: objectId,
   version: { type: Number, default: 0 },
   state: { type: String, enum: ['checking', 'pending', 'completed', 'cancelled'], default: 'checking' },

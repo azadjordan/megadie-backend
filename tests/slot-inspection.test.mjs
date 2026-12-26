@@ -18,7 +18,7 @@ import { lockSlotWrites } from '../utils/slotWriteGuard.js';
 const oid = () => new mongoose.Types.ObjectId();
 const productA = oid();
 const productB = oid();
-const item = (productId, sku, quantity) => ({ productId: String(productId), sku, quantity });
+const item = (productId, sku, quantity) => ({ productId: String(productId), sku, quantity, decision: 'confirmed' });
 
 test('inspection requires explicit counts, including a zero for missing stock', () => {
   const expected = [item(productA, 'WHITE', 30)];
@@ -169,6 +169,7 @@ test('one linked inspection applies actual counts once, logs corrections, and re
   });
   assert.equal(resumed.state, 'checking');
   assert.equal(resumed.shelves[0].draft[0].quantity, 5);
+  assert.equal(resumed.shelves[0].draft[0].decision, undefined);
   await updateInspection(worker, next.id, {
     action: 'complete', version: 2, requestId: 'finish-check-00002',
     sheets: [{ slotId: String(left), items: [item(productA, 'WHITE', 5)] }],
@@ -176,4 +177,19 @@ test('one linked inspection applies actual counts once, logs corrections, and re
   assert.equal(stock.find(row => matched(row.slot, left)).qty, 5);
   assert.equal(movements.length, 4);
   assert.ok(!slots[0].slotInspection);
+});
+
+test('manual counting allows incomplete drafts but never posts a blank or unconfirmed difference', () => {
+  const expected = [item(productA, 'WHITE', 30)];
+  const validate = (rows, draft = false) => validateCountRows(expected, rows, { manual: true, draft });
+  const match = { ...expected[0], decision: 'match' };
+  const missing = { ...match, quantity: 0 };
+  assert.equal(validate([], true).size, 0);
+  assert.throws(() => validate([]), /Enter zero/);
+  assert.throws(() => validate([{ ...match, decision: undefined }]), /confirm/);
+  assert.throws(() => validate([missing]), /confirm/);
+  assert.throws(() => validate([{ ...missing, decision: 'different' }]), /confirm/);
+  assert.equal(validate([{ ...missing, decision: 'confirmed' }]).size, 1);
+  assert.throws(() => validate([match, item(productB, 'RED', 0)]), /positive/);
+  assert.equal(validate([match, item(productB, 'RED', 3)]).size, 2);
 });

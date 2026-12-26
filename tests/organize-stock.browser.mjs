@@ -47,7 +47,7 @@ for (const width of [320, 1280]) test('Organize Stock from suggestion through ve
         if (lostPlacement && method === 'GET') return route.abort('failed');
         if (method === 'GET') return reply({ data: await getMove(inventory.worker, id) });
         // A rejected count must not clear the worker's edited quantities.
-        if (width === 320 && body.action === 'complete' && !writes.includes('rejected')) {
+        if (width === 320 && body.action === 'save_slot' && !writes.includes('rejected')) {
           writes.push('rejected');
           return reply({ message: 'Review the counted stock again.' }, 409);
         }
@@ -73,40 +73,54 @@ for (const width of [320, 1280]) test('Organize Stock from suggestion through ve
   const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   try {
     await page.goto(origin + '/packing/make-space');
-    await page.getByRole('link',{name:'Check Slots',exact:true}).getByText('0 / 8 checked').waitFor();
-    await page.getByRole('link',{name:'Organize Stock',exact:true}).getByText('0 / 2 moves').waitFor();
-    await page.getByRole('progressbar', { name: 'Daily movements' }).waitFor();
     await click('Review move');
+    assert.equal(await page.getByRole('progressbar').count(), 0);
     await click('Check slots');
-    await page.getByText('Destination · 1 of 2').waitFor();
+    await page.getByRole('heading', { name: 'Check E1' }).waitFor();
     await fits();
-    await click('Contents match');
-    await page.getByText('Source · 2 of 2').waitFor();
+    const field = page.getByLabel(/Actual quantity for/);
+    const enter = async (i, n) => {
+      await field.nth(i).fill(String(n));
+      await field.nth(i).press('Enter');
+    };
+    assert.equal(await field.first().inputValue(), '');
+    assert.ok(await page.getByRole('button',{name:'Save E1',exact:true}).isDisabled());
     if (width === 320) {
-      await click('Correct contents');
-      await page.getByRole('spinbutton',{name:/UltraViolet/}).fill('4');
-      await click('Confirm contents');
-      await click('Save corrections');
+      await enter(0,4);
+      await page.getByText('Are you sure?').waitFor();
+      await page.getByRole('button',{name:/Confirm 4 for/}).click();
+      await enter(1,3);
+      await click('Save E1');
       await page.getByText('Review the counted stock again.').waitFor();
-      await click('Review corrections');
-      await page.getByText('5 → 4').waitFor();
-      await click('Save corrections');
-    } else await click('Contents match');
-    await page.getByText('After moving').waitFor();
+      assert.equal(await field.first().inputValue(), '4');
+    } else await enter(0,3);
+    await click('Save E1');
+    await click('Next');
+    await page.getByRole('heading', { name: 'Check C5' }).waitFor();
+    await enter(0,16);
+    await click('Save C5');
+    await page.getByText('C5 checked').waitFor();
     await fits();
     if (process.env.ORGANIZE_SHOTS) await page.screenshot({path:'/tmp/organize-preview-' + width + '.png', fullPage:true});
-    await click('Start move');
-    await click('Placed in C5-AE1');
+    await click('Next');
+    await page.getByText('Move now', {exact:true}).waitFor();
+    await fits();
+    if (width === 1280) {
+      await page.reload();
+      await page.getByText('Where are the rolls?').waitFor();
+      await click('Still in E1 or carrying them');
+    }
+    await click('Placed in C5');
     if (width === 320) {
       await page.getByText(/Checking your last save/).waitFor();
       lostPlacement = false;
       await page.reload();
       assert.equal(inventory.movements.filter(m => m.type === 'MOVE').length, 1);
     }
-    await click(width === 320 ? 'Remaining stock matches' : 'Confirm E1-AE1 is empty');
+    await click('Finish');
     await page.getByRole('link',{name:'Done'}).waitFor();
     assert.deepEqual(inventory.counts(),width===320 ? [[0,3],[20,0]] : [[0,0],[16,3]]);
-    assert.deepEqual(writes,['start', ...(width === 320 ? ['rejected'] : []), 'complete','begin','place','finish']);
+    assert.deepEqual(writes,['start', ...(width === 320 ? ['rejected'] : []), 'save_slot','save_slot','begin','place','finish']);
     assert.deepEqual(unexpected,[]);
   } catch (error) {
     console.error(unexpected, writes, (await page.locator('body').innerText()).slice(0,1200));

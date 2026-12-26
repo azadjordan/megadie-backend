@@ -13,7 +13,7 @@ const handle = action => asyncHandler(async (req, res) => {
   }
 });
 
-export const overview = handle(req => inspectionOverview(req.user));
+export const overview = handle(req => inspectionOverview(req.user, req.query.progress !== '0'));
 export const start = handle(req => startInspection(req.user, req.body || {}));
 export const read = handle(req => getInspection(req.user, req.params.id));
 export const update = handle(req => updateInspection(req.user, req.params.id, req.body || {}));

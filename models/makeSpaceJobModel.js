@@ -18,6 +18,11 @@ const jobSchema = new Schema({
   workerName: String,
   // No phase on legacy Make Space jobs. Keep their original recovery workflow.
   phase: { type: String, enum: ['checking', 'ready', 'moving', 'verify', 'done'] },
+  staged: Boolean,
+  sourceInspection: objectId,
+  sourceResult: String,
+  destinationResult: String,
+  reconcileOnly: Boolean,
   inspection: { type: objectId, ref: 'SlotInspection' },
   sourceBefore: { type: [item], default: undefined },
   destinationBefore: { type: [item], default: undefined },

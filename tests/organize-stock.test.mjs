@@ -53,7 +53,7 @@ test('inspection, transfer, repeat requests and final verification retain unrela
   await assert.rejects(f.act('place',{destinationId:f.destinationId}), /Finish checking/);
   await assert.rejects(updateInspection(f.worker, f.inspections[0]._id, { version:0, requestId:randomUUID(),action:'cancel' }), /Organize Stock/);
   const sheets = f.sheets();
-  sheets[1].items[0].quantity = 4;
+  Object.assign(sheets[1].items[0], { quantity: 4, decision: 'confirmed' });
   const ready = await f.act('complete',{ sheets });
   assert.equal(ready.phase,'ready');
   assert.equal(ready.steps[0].items[0].quantity,4);
@@ -77,7 +77,7 @@ test('corrected source now empty closes without inventing a transfer',async t =>
   const f = fixture(t);
   await f.start();
   const sheets = f.sheets();
-  sheets[1].items.forEach(item => {item.quantity=0;});
+  sheets[1].items.forEach(item => {item.quantity=0;item.decision='confirmed';});
   assert.equal((await f.act('complete',{sheets})).closedReason,'checked_only');
   assert.equal(f.movements.length,2);
   assert.ok(f.movements.every(m => m.type === 'ADJUST_OUT'));
@@ -92,7 +92,7 @@ test('pause releases clean shelves, resume rechecks, unresolved counts stay prot
   await f.act('resume');
   assert.equal(f.inspections.length,2);
   const sheets=f.sheets();
-  sheets[1].items[0].quantity=2;
+  Object.assign(sheets[1].items[0], { quantity: 2, decision: 'different' });
   assert.equal((await f.act('pause',{sheets})).closedReason,'follow_up');
   assert.ok(f.slots[0].slotInspection && !f.slots[1].slotInspection);
   assert.equal(f.inspections.at(-1).state,'pending');
@@ -158,7 +158,7 @@ test('disappearing match never silently turns into a mixed placement',async t=>{
   const f=fixture(t,{from:[5,0],to:[15,2]});
   await f.start();
   const sheets=f.sheets();
-  sheets[0].items[0].quantity=0;
+  Object.assign(sheets[0].items[0], { quantity: 0, decision: 'confirmed' });
   const result=await f.act('complete',{sheets});
   assert.equal(result.closedReason,'checked_only');
   assert.deepEqual(f.counts(),[[5,0],[0,2]]);
@@ -173,7 +173,7 @@ test('recheck reclaims the pair for physical counts before placement', async t =
   assert.equal((await f.act('recheck',{verified:true})).phase,'checking');
   assert.ok(f.slots.every(s => s.slotInspection && !s.makeSpaceJob));
   const sheets = f.sheets();
-  sheets[1].items[0].quantity = 4;
+  Object.assign(sheets[1].items[0], { quantity: 4, decision: 'confirmed' });
   assert.equal((await f.act('complete',{sheets})).phase,'ready');
   assert.equal(f.movements.length,1);
   assert.ok(f.slots.every(s => !s.slotInspection && s.makeSpaceJob));
@@ -186,4 +186,32 @@ test('reserve thresholds and recent placement ranking', () => {
   const shelves = [slot('A1',{Blue:1}),slot('A2',{Blue:4})];
   assert.equal(planOrganization(shelves).routes[0].source.id,'A1');
   assert.equal(planOrganization(shelves,{recent:new Set(['A1:Blue'])}).routes[0].source.id,'A2');
+});
+
+test('manual checks reject bulk confirmation and destination-only corrections', async t => {
+  const f = fixture(t);
+  const overview = await makeSpaceOverview(f.worker, false);
+  assert.equal('progress' in overview || 'inspections' in overview, false);
+  assert.ok(overview.routes.length);
+  await f.start();
+  const sheets = f.sheets();
+  delete sheets[0].items[0].decision;
+  await assert.rejects(f.act('complete', { sheets }), /confirm/);
+  Object.assign(sheets[0].items[0], { quantity: 18, decision: 'confirmed' });
+  await assert.rejects(f.act('destination_only', { sheets: [sheets[0]] }), /both slots/);
+  assert.equal(f.movements.length, 0);
+  assert.deepEqual(f.counts(), [[5,3],[16,0]]);
+});
+
+test('independent missing source is corrected once and stops before destination', async t => {
+  const f = fixture(t, { from: [0, 3] });
+  await f.start(2);
+  const [source] = f.sheets();
+  Object.assign(source.items[0], { quantity: 0, decision: 'confirmed' });
+  const done = await f.act('save_slot', { sheets: [source] });
+  assert.equal(done.closedReason, 'checked_only');
+  assert.equal(done.sourceResult, 'corrected');
+  assert.deepEqual(f.counts(), [[0, 0], [16, 0]]);
+  assert.deepEqual(f.movements.map(m => m.type), ['ADJUST_OUT']);
+  assert.ok(f.slots.every(s => !s.slotInspection && !s.makeSpaceJob));
 });

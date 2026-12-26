@@ -3,7 +3,7 @@ import { adminMoves, checkMoves, getMove, makeSpaceOverview, moveHistory, setSou
 
 export const overview = asyncHandler(async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json({ data: await makeSpaceOverview(req.user) });
+  res.json({ data: await makeSpaceOverview(req.user, req.query.progress !== '0') });
 });
 export const check = asyncHandler(async (req, res) => res.json({ data: await checkMoves(req.user) }));
 export const skip = asyncHandler(async (req, res) => res.json({ data: await setSourceSkipped(req.user, req.params.id, true) }));

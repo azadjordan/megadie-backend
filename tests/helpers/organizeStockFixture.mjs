@@ -87,15 +87,15 @@ export function fixture(t, { from = [5, 3], to = [16, 0] } = {}) {
   mock(SlotItem.prototype, 'deleteOne', async function () { stock.splice(stock.indexOf(this), 1); });
   mock(InventoryMovement, 'create', async rows => { movements.push(...rows); return rows; });
   const suggested = async () => (await makeSpaceOverview(worker)).routes;
-  const start = async () => {
+  const start = async (checkVersion) => {
     const route = (await suggested()).find(r => eq(r.source.id, slots[0]._id));
-    return startMove(worker, { workflow: 'organize', requestId: randomUUID(), sourceId: route.source.id,
+    return startMove(worker, { checkVersion, workflow: 'organize', requestId: randomUUID(), sourceId: route.source.id,
       destinationId: route.steps[0].destination.id, token: route.token });
   };
   const get = () => getMove(worker, jobs[0]._id);
   const act = (action, args = {}) => updateMove(worker, jobs[0]._id, { action, version: jobs[0].version, requestId: randomUUID(), ...args });
   const sheets = () => inspections.at(-1).shelves.map(s => ({ slotId: String(s.slotId),
-    items: s.expected.map(i => ({ productId: String(i.productId), sku: i.sku, quantity: i.quantity })) }));
+    items: s.expected.map(i => ({ productId: String(i.productId), sku: i.sku, quantity: i.quantity, decision: 'match' })) }));
   const counts = () => slots.map(s => products.map(p => stock.find(r => eq(r.product,p._id) && eq(r.slot,s._id))?.qty || 0));
   return { worker, slots, products, jobs, inspections, movements, reserved, suggested, start, get, act, sheets, counts,
     destinationId: String(slots[1]._id) };

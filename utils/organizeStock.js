@@ -1,4 +1,4 @@
-import { beginMoveCheck, changeMoveCheck } from './slotInspection.js';
+import { beginMoveCheck, changeMoveCheck, saveMoveSlot } from './slotInspection.js';
 import { organizePair } from './organizeStockPlanner.js';
 import { readMoveShelves, tokenFor, availableShelf } from './makeSpacePlanner.js';
 import { ReservationError } from './slotWriteGuard.js';
@@ -46,6 +46,36 @@ export async function recheckPair(job, session, failedKeys) {
 }
 
 export async function processCheck(job, body, session, { claimRoute, closeJob, previousFailedKeys }) {
+  if (job.staged && body.action === 'save_slot') {
+    const projected = await saveMoveSlot(job, body, session);
+    const failedKeys = await previousFailedKeys(session);
+    const pair = await currentPair(job, session, failedKeys);
+    if (!job.destinationResult) {
+      // Only ignore the exact inspection holds verified by saveMoveSlot.
+      for (const slot of pair.shelves) {
+        if (id(slot.slotInspection) !== id(job.inspection)) fail('Slot protection changed.');
+        slot.slotInspection = undefined;
+      }
+      if (projected) {
+        const occupied = projected.reduce((n, item) => n + item.quantity * item.unitCbm, 0);
+        Object.assign(pair.source, { items: projected, occupied, occupiedCbm: occupied,
+          invalid: projected.some(item => item.invalid) });
+      }
+      pair.route = organizePair(pair.shelves, ...pairIds(job), { failedKeys });
+      if (sameTask(job, pair)) return;
+      if (projected) {
+        job.reconcileOnly = true;
+        return;
+      }
+      await changeMoveCheck(job, { action: 'close' }, session);
+      return closeJob(job, session, 'checked_only');
+    }
+    if (job.reconcileOnly || !sameTask(job, pair)) return closeJob(job, session, 'checked_only');
+    rememberPair(job, pair);
+    await claimRoute(job, pair.route, pair.shelves, session);
+    job.phase = 'ready';
+    return;
+  }
   const state = await changeMoveCheck(job, body, session);
   if (state === 'checking') return;
   if (['destination_only', 'does_not_fit'].includes(body.action)) {

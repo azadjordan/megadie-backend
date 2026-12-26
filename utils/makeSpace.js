@@ -53,7 +53,8 @@ function view(job) {
   const data = job.toObject ? job.toObject() : job;
   return {
     id: id(data), warehouse: data.warehouse, workerName: data.workerName, source: data.source, state: data.state,
-    phase: data.phase, inspection: data.inspection,
+    staged: data.staged, sourceResult: data.sourceResult, destinationResult: data.destinationResult,
+    reconcileOnly: data.reconcileOnly, phase: data.phase, inspection: data.inspection,
     ...(data.phase && data.state === 'active' ? { sourceBefore: data.sourceBefore, destinationBefore: data.destinationBefore } : {}),
     grouped: data.grouped, partial: data.partial, version: data.version, steps: data.steps, originalSteps: data.originalSteps, placements: data.placements,
     closedAt: data.closedAt, closedReason: data.closedReason, issue: data.issue, resolutions: data.resolutions,
@@ -104,7 +105,7 @@ async function recentJobs() {
     .select('closedAt state closedReason grouped placements.destination.id placements.items.productId').lean();
 }
 
-export async function makeSpaceOverview(actor) {
+export async function makeSpaceOverview(actor, includeProgress = true) {
   const enabled = actor.isWorker && makeSpaceEnabled();
   const day = dayKey();
   const [active, check] = await Promise.all([
@@ -114,14 +115,14 @@ export async function makeSpaceOverview(actor) {
   const issue = active ? null : await MakeSpaceJob.findOne({ warehouse, worker: actor._id, state: 'issue' }).sort({ updatedAt: -1 }).lean();
   const [shelves, jobs] = enabled ? await Promise.all([readMoveShelves(null, { organize: true }), recentJobs()]) : [];
   const [inspections, progress, suggestions] = await Promise.all([
-    enabled ? inspectionProgress(shelves, day) : null,
-    enabled ? dailyProgress(shelves, day, jobs) : null,
+    enabled && includeProgress ? inspectionProgress(shelves, day) : null,
+    enabled && includeProgress ? dailyProgress(shelves, day, jobs) : null,
     enabled && !active ? readSuggestions(check?.skipped, shelves, jobs) : { level: null, routes: [], dismissedAll: false },
   ]);
   return {
     workflow: 'organize', enabled, active: active || issue ? view(active || issue) : null, day,
     check: check?.checkedAt ? { checkedAt: check.checkedAt, suggestions: check.suggestions } : null,
-    progress, inspections, ...suggestions,
+    ...(includeProgress ? { progress, inspections } : {}), ...suggestions,
   };
 }
 
@@ -219,7 +220,7 @@ export async function startMove(actor, body) {
     const route = organizePair(shelves, sourceId, destinationId, { failedKeys: await previousFailedKeys(session) });
     if (!route || route.token !== reviewedToken) fail('This move changed. Refresh and review the current suggestion.');
     const job = new MakeSpaceJob({ warehouse, worker: current._id, workerName: current.name,
-      source: route.source, startKey: key, startToken: route.token, originalSteps: route.steps });
+      staged: body.checkVersion === 2, source: route.source, startKey: key, startToken: route.token, originalSteps: route.steps });
     rememberPair(job, { route, source: shelves.find(s => id(s) === sourceId), target: shelves.find(s => id(s) === destinationId) });
     await beginMoveCheck(job, session);
     await job.save({ session });
@@ -238,6 +239,13 @@ export async function getMove(actor, key) {
   const job = await readJob(actor, key);
   if (job.phase && job.inspection) {
     const check = await SlotInspection.findOne({ _id: job.inspection, worker: job.worker }).select('shelves state version').lean();
+    if (actor.isAdmin && check && job.sourceInspection && id(job.sourceInspection) !== id(job.inspection)) {
+      const source = await SlotInspection.findById(job.sourceInspection).select('shelves').lean();
+      if (source) {
+        const saved = source.shelves.filter(s => !check.shelves.some(row => id(row.slotId) === id(s.slotId)));
+        check.shelves.unshift(...saved.map(s => ({ ...s, completedSeparately: true })));
+      }
+    }
     const detail = actor.isAdmin || (job.state === 'active' && job.phase === 'checking');
     return { ...view(job), check: check && (detail ? { id: id(check), ...check } :
       { state: check.state, count: check.shelves.length }) };
@@ -320,6 +328,7 @@ async function placeStock(job, actor, body, session) {
   if (job.phase) {
     job.partial = !complete;
     job.phase = 'verify';
+    if (job.staged) await verifiedResult(job, session);
     if (!complete) {
       job.fitFailures.push({ key: step.fitKey, at: new Date() });
       // Suppress the failed pair at its actual post-transfer counts too.
@@ -341,7 +350,7 @@ async function placeStock(job, actor, body, session) {
 }
 
 async function finishMove(job, body, session) {
-  verified(body);
+  if (!(job.staged && !job.partial && body.action === 'finish')) verified(body);
   if (job.steps.length || !job.placements.length) fail('Save all placements before confirming the source shelf.');
   if (job.phase) {
     if (job.phase !== 'verify') fail('Confirm the placement first.');
@@ -386,7 +395,7 @@ async function organizeAction(job, worker, action, body, session) {
     return;
   }
   if (job.phase === 'ready' && action === 'begin') {
-    verified(body);
+    if (!job.staged) verified(body);
     await verifyClaims(job, pairIds(job), session);
     await verifyPlan(job, session);
     job.phase = 'moving';

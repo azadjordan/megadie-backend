@@ -149,9 +149,9 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     return status == null ? { status: response.status, data: result.data } : result.data;
   }
 
-  async function seed(unit, counts, positions) {
+  async function seed(unit, counts, positions, sku = 'RIB-' + unit) {
     const product = (await Product.collection.insertOne({ productType: 'Ribbon', cbm: 0.001, name: 'Test Ribbon ' + unit,
-      sku: 'RIB-' + unit, packingUnit: '100yd Roll' })).insertedId;
+      sku, packingUnit: '100yd Roll' })).insertedId;
     const slots = [];
     for (const [index, qty] of counts.entries()) {
       const slot = await Slot.create({ store: 'AE1', unit, position: positions?.[index] ?? index + 1, cbm: 0.01, occupiedCbm: qty * 0.001 });
@@ -180,7 +180,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
   const proposal = async (from, to) => organizePair(await readMoveShelves(null, { organize: true }), id(from), id(to));
   async function checked(job, actor = worker) {
     const { check } = await call(base + '/jobs/' + job.id, { actor });
-    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected }));
+    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected.map(row => ({ ...row, decision: 'match' })) }));
     const ready = await action(job, 'complete', { sheets }, { actor });
     assert.equal(ready.phase, 'ready');
     return action(ready, 'begin', { verified: true }, { actor });
@@ -446,9 +446,9 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     const summary = await call(path);
     assert.equal(summary.active.organizeJob, job.id);
     const { check } = await get(job);
-    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected }));
+    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected.map(row => ({ ...row, decision: 'match' })) }));
     await call(checkPath, { status: 409, body: { version: 0, requestId: randomUUID(), action: 'complete', sheets } });
-    sheets[1].items[0].quantity = 1;
+    Object.assign(sheets[1].items[0], { quantity: 1, decision: 'confirmed' });
     const paused = await action(job, 'pause', { sheets, identificationSlots: [id(source)] });
     assert.equal(paused.closedReason, 'follow_up');
     assert.equal(await Slot.countDocuments({ slotInspection: job.inspection }), 1);
@@ -470,8 +470,8 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.equal(await Slot.countDocuments({ makeSpaceJob: job.id }), 0);
     assert.equal(await Slot.countDocuments({ slotInspection: next.inspection }), 2);
     const { check } = await get(job);
-    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected }));
-    sheets[0].items[0].quantity = 8;
+    const sheets = check.shelves.map(s => ({ slotId: s.slotId, items: s.expected.map(row => ({ ...row, decision: 'match' })) }));
+    Object.assign(sheets[0].items[0], { quantity: 8, decision: 'confirmed' });
     const body = { action: 'complete', requestId: randomUUID(), version: next.version, sheets };
     const result = await call(base + '/jobs/' + job.id, { body });
     assert.equal(result.closedReason, 'checked_only');
@@ -536,6 +536,97 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.equal(await Slot.countDocuments({ makeSpaceJob: job.id }), 0);
   });
 
+  async function stagedJob(position) {
+    const { slots: [source, target] } = await seed('B', [2, 4], [position, position + 1], 'STAGED-' + position);
+    const route = await proposal(source, target);
+    const job = await call(base + '/jobs', { body: { workflow: 'organize', checkVersion: 2,
+      sourceId: id(source), destinationId: id(target), token: route.token, requestId: randomUUID() } });
+    const sheet = (slot, quantity, match) => ({ sheets: [{ slotId: id(slot), items: [
+      { productId: route.steps[0].items[0].productId, sku: 'STAGED-' + position, quantity, decision: match ? 'match' : 'confirmed' },
+    ] }] });
+    return { job, source, target, sheet };
+  }
+
+  await t.test('staged checks defer linked quantities, reject stale actions and place the revised amount once', async () => {
+    const { job, source, target, sheet } = await stagedJob(4);
+    const input = { ...sheet(source, 3), requestId: randomUUID() };
+    await action(job, 'save_slot', sheet(target, 4, true), { status: 400 });
+    await action(job, 'complete', input, { status: 409 });
+    const saved = await action(job, 'save_slot', input);
+    assert.equal(saved.sourceResult, 'pending');
+    assert.equal((await action(job, 'save_slot', input)).version, saved.version);
+    await action(job, 'save_slot', sheet(source, 2, true), { status: 409 });
+    assert.equal((await SlotItem.findOne({ slot: source._id })).qty, 2);
+    assert.equal(await Slot.countDocuments({ slotInspection: job.inspection }), 2);
+    await action(saved, 'begin', {}, { status: 409 });
+    const ready = await action(saved, 'save_slot', sheet(target, 3));
+    assert.equal(ready.steps[0].items[0].quantity, 3);
+    assert.equal(await Slot.countDocuments({ makeSpaceJob: job.id }), 2);
+    const moving = await action(ready, 'begin');
+    const receipt = await action(moving, 'place', { destinationId: id(target) });
+    const done = await action(receipt, 'finish');
+    assert.equal(done.state, 'freed');
+    assert.equal((await SlotItem.findOne({ slot: target._id })).qty, 6);
+    assert.equal(await Slot.countDocuments({ makeSpaceJob: job.id }), 0);
+  });
+
+  await t.test('missing shared source requires reconciliation and cannot revive the move', async () => {
+    const { job, source, target, sheet } = await stagedJob(6);
+    const saved = await action(job, 'save_slot', sheet(source, 0));
+    assert.equal(saved.reconcileOnly, true);
+    const ended = await action(saved, 'save_slot', sheet(target, 6));
+    assert.equal(ended.closedReason, 'checked_only');
+    assert.equal(ended.placements.length, 0);
+    assert.equal(await Slot.countDocuments({ slotInspection: job.inspection }), 0);
+  });
+
+  await t.test('independent source survives a destination retry and changed capacity', async () => {
+    const { job, source, target, sheet } = await stagedJob(8);
+    const saved = await action(job, 'save_slot', sheet(source, 2, true));
+    assert.notEqual(saved.inspection, job.inspection);
+    assert.equal(await Slot.countDocuments({ slotInspection: saved.inspection }), 2);
+    await action(saved, 'save_slot', sheet(source, 2, true), { status: 400 });
+    const ended = await action(saved, 'save_slot', sheet(target, 10));
+    assert.equal(ended.closedReason, 'checked_only');
+    assert.equal((await SlotItem.findOne({ slot: target._id })).qty, 10);
+    assert.equal(await Slot.countDocuments({ slotInspection: saved.inspection }), 0);
+  });
+
+  await t.test('pausing a linked discrepancy preserves both counts and holds until reconciliation', async () => {
+    const { job, source, target, sheet } = await stagedJob(10);
+    const saved = await action(job, 'save_slot', sheet(source, 3));
+    const paused = await action(saved, 'pause', sheet(target, 3));
+    assert.equal(paused.closedReason, 'follow_up');
+    assert.equal(await Slot.countDocuments({ slotInspection: job.inspection }), 2);
+    const path = '/packing/check-slots/' + job.inspection;
+    const pending = await call(path);
+    assert.equal(pending.state, 'pending');
+    assert.deepEqual(pending.shelves.map(s => s.draft[0].quantity), [3, 3]);
+    const resumed = await call(path, { body: { version: pending.version, requestId: randomUUID(), action: 'resume' } });
+    assert.ok(resumed.shelves.every(s => !s.draft[0].decision));
+    await call(path, { body: { version: resumed.version, requestId: randomUUID(), action: 'complete',
+      sheets: [...sheet(source, 3).sheets, ...sheet(target, 3).sheets] } });
+    assert.equal(await Slot.countDocuments({ slotInspection: job.inspection }), 0);
+  });
+
+  await t.test('destination save rejects a lost source hold and a partial placement still requires verification', async () => {
+    const { job, source, target, sheet } = await stagedJob(12);
+    const saved = await action(job, 'save_slot', sheet(source, 2, true));
+    await Slot.updateOne({ _id: source._id }, { $unset: { slotInspection: '' } });
+    await action(saved, 'save_slot', sheet(target, 3), { status: 409 });
+    assert.equal((await SlotItem.findOne({ slot: target._id })).qty, 4);
+    await Slot.updateOne({ _id: source._id }, { $set: { slotInspection: saved.inspection } });
+    const ready = await action(saved, 'save_slot', sheet(target, 4, true));
+    const moving = await action(ready, 'begin');
+    const receipt = await action(moving, 'place', { destinationId: id(target), verified: true,
+      quantities: [{ productId: moving.steps[0].items[0].productId, quantity: 1 }] });
+    await action(receipt, 'finish', {}, { status: 400 });
+    const done = await action(receipt, 'finish', { verified: true });
+    assert.equal(done.closedReason, 'partial');
+    assert.equal((await SlotItem.findOne({ slot: source._id })).qty, 1);
+    assert.equal((await SlotItem.findOne({ slot: target._id })).qty, 5);
+  });
+
   await t.test('phone retry and admin partial placement recovery through Movements', { skip: !frontend }, async browserTest => {
     const browserWorker = await user('Phone', { isWorker: true });
     await Slot.updateMany({}, { $set: { isActive: false } });
@@ -586,13 +677,13 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     const recentTab = page.getByRole('link', { name: 'Recent orders', exact: true });
     assert.equal(await activeTab.getAttribute('aria-current'), 'page');
     await makeSpaceTab.click();
-    const suggestion = page.locator('article').filter({ has: page.getByRole('heading', { name: source.label + ' → ' + destination.label, exact: true }) });
+    const suggestion = page.locator('article').filter({ has: page.getByRole('heading', { name: 'F1 → F2', exact: true }) });
     await suggestion.getByLabel('More options for ' + source.label).click();
     await suggestion.getByRole('button', { name: 'Hide for today', exact: true }).click();
     await suggestion.waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Undo', exact: true }).click();
     await suggestion.waitFor();
-    await makeSpaceTab.getByText('Optional today').waitFor();
+    assert.equal(await makeSpaceTab.getByText('Optional today').count(), 0);
     assert.equal(await makeSpaceTab.locator('[aria-hidden="true"]').count(), 0);
     assert.ok(await page.getByRole('region', { name: 'Suggested moves' }).locator('article').count());
     await recentTab.click();
@@ -600,13 +691,24 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.equal(await page.getByRole('heading', { name: 'Move history', exact: true }).count(), 0);
     await makeSpaceTab.click();
     await suggestion.getByRole('button', { name: 'Review move' }).click();
-    for (const name of ['Check slots', 'Contents match', 'Contents match', 'Start move', 'Placed in ' + destination.label]) {
+    async function enterCounts(tab, values) {
+      await tab.getByRole('button', { name: 'Check slots', exact: true }).click();
+      for (const count of [...values].reverse()) {
+        const field = tab.getByLabel(/Actual quantity for/);
+        await field.fill(String(count));
+        await field.press('Enter');
+        await tab.getByRole('button', { name: /^Save [A-Z]\d+$/ }).click();
+        await tab.getByRole('button', { name: 'Next', exact: true }).click();
+      }
+    }
+    await enterCounts(page, [4, 2]);
+    for (const name of ['Placed in ' + destination.label.replace(/-AE1$/, '')]) {
       await page.getByRole('button', { name, exact: true }).click();
     }
     await page.getByText(/Checking your last save/).waitFor();
     recovery = true;
     await page.reload();
-    const finish = page.getByRole('button', { name: 'Confirm ' + source.label + ' is empty', exact: true });
+    const finish = page.getByRole('button', { name: 'Finish', exact: true });
     await finish.click();
     await page.getByRole('heading', { name: 'Slot freed', exact: true }).waitFor();
     assert.equal(await InventoryMovement.countDocuments({ 'meta.makeSpaceJob': new mongoose.Types.ObjectId(lostJob) }), 1);
@@ -706,7 +808,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     const { page: stagedPage } = await open(stagedWorker);
     await stagedPage.goto(browserOrigin + '/packing/make-space');
     for (const [sourceLabel, target] of [['N1-AE1', 'N2-AE1'], ['O1-AE1', 'O8-AE1']]) {
-      const title = sourceLabel + ' → ' + target;
+      const title = sourceLabel.replace(/-AE1$/, '') + ' → ' + target.replace(/-AE1$/, '');
       const card = stagedPage.locator('article').filter({ has: stagedPage.getByRole('heading', { name: title, exact: true }) });
       await card.getByRole('button', { name: 'Review move' }).click();
       if (sourceLabel === 'O1-AE1') {
@@ -719,7 +821,8 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
         await reviewDialog.getByRole('button', { name: 'Refresh suggestions' }).click();
         await card.getByRole('button', { name: 'Review move' }).click();
       }
-      for (const name of ['Check slots', 'Contents match', 'Contents match', 'Start move', 'Placed in ' + target, 'Confirm ' + sourceLabel + ' is empty']) {
+      await enterCounts(stagedPage, sourceLabel === 'N1-AE1' ? [7, 2] : [6, 3]);
+      for (const name of ['Placed in ' + target.replace(/-AE1$/, ''), 'Finish']) {
         await stagedPage.getByRole('button', { name, exact: true }).click();
       }
       await stagedPage.getByRole('heading', { name: 'Slot freed', exact: true }).waitFor();
