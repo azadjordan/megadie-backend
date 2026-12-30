@@ -799,7 +799,11 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
       await row('ORD-PAID-PACKED').getByRole('button', { name: 'Confirm handoff', exact: true }).waitFor();
       await row('ORD-PAYMENT-PENDING').getByRole('group', { name: 'Billing', exact: true }).getByText('Partly paid', { exact: true }).waitFor();
       await row('ORD-PAYMENT-PENDING').getByRole('button', { name: 'Record payment', exact: true }).waitFor();
-      await row('ORD-STOCK-PENDING').getByRole('group', { name: 'Stock', exact: true }).getByText('Pending', { exact: true }).waitFor();
+      const stock = number => row(number).getByRole('group', { name: 'Stock', exact: true });
+      await stock('ORD-PACKED').getByText('Reserved', { exact: true }).waitFor();
+      await stock('ORD-PACKED').getByText('Deduction pending', { exact: true }).waitFor();
+      await stock('ORD-DELIVERED').getByText('Awaiting invoice', { exact: true }).waitFor();
+      await stock('ORD-STOCK-PENDING').getByText('Ready to deduct', { exact: true }).waitFor();
       await row('ORD-STOCK-PENDING').getByRole('button', { name: 'Finalize stock', exact: true }).waitFor();
       await row('ORD-REPORT-PENDING').getByRole('link', { name: '1 report needs checking', exact: true }).waitFor();
       await row('ORD-BALANCE-UNKNOWN').getByText('Balance unavailable', { exact: true }).waitFor();
@@ -820,7 +824,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
       }
       assert.equal(await row('ORD-PAYMENT-PENDING').getByRole('group', { name: 'Billing', exact: true }).getByText(/^Total /).count(), 1);
       assert.equal(await page.getByText('No checks pending', { exact: true }).count(), 0);
-      assert.equal(await page.getByText('Ready to deduct', { exact: true }).count(), 0);
+      assert.equal(await page.getByText('Ready to deduct', { exact: true }).count(), 1);
     }
     await checkProgress(false);
     const paymentRow = page.getByRole('row').filter({ has: page.getByText('ORD-UNPAID', { exact: true }) });
