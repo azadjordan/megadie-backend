@@ -1,4 +1,6 @@
 import mongoose from 'mongoose';
+import Courier from '../models/courierModel.js';
+import { activeCourier } from './courierIdentity.js';
 import Order from '../models/orderModel.js';
 import User from '../models/userModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
@@ -23,16 +25,22 @@ export async function fulfillmentStaff() {
     .select(staffFields).sort({ name: 1, _id: 1 }).lean();
 }
 
+// Shared admin-only projection. One query for the whole orders page, including inactive assignments.
+export async function fulfillmentCouriers() {
+  if (!fulfillmentEnabled()) return [];
+  return Courier.find().select('name phoneNumber whatsappNumber isActive').sort({ nameKey: 1 }).lean();
+}
+
 export async function readFulfillment(orderId, actor) {
   if (!fulfillmentEnabled() || !actor.isAdmin) fail('Unavailable', 403);
-  const [sheet, order, staff, pickup] = await Promise.all([
+  const [sheet, order, staff, pickup, couriers] = await Promise.all([
     getPackingView(orderId, actor), Order.findById(orderId).select('+reservationRevision').lean(),
-    fulfillmentStaff(), readCourierPickup(orderId),
+    fulfillmentStaff(), readCourierPickup(orderId), fulfillmentCouriers(),
   ]);
   if (!order || sheet.version !== pickup?.version || sheet.version !== (order.reservationRevision || 0))
     fail('Order changed. Refresh the assignment.');
-  const plan = adminPlan(order, staff, pickup);
-  return { sheet, staff, pickup, plan, out: deliveryIsOut(order), driverInstructions: order.driverInstructions || '',
+  const plan = adminPlan(order, staff, pickup, couriers);
+  return { sheet, staff, couriers: couriers.filter(c => c.isActive), pickup, plan, out: deliveryIsOut(order), driverInstructions: order.driverInstructions || '',
     blocked: Boolean(order.stockReturn?.task || order.stockFinalizedAt || order.status !== 'Shipping') };
 }
 
@@ -137,11 +145,17 @@ export async function saveFulfillment(orderId, actor, body) {
       const { method, worker, owner } = body.plan;
       if (!['company','courier','collection','undecided'].includes(method) ||
         Number(Boolean(worker)) + Number(Boolean(owner)) !== Number(method === 'company')) fail('Choose one delivery arrangement.', 400);
-      if (activeBooking(order) && method !== 'courier') {
+      if (method !== 'courier' && body.plan.courierId != null) fail('Select a courier only for external delivery.', 400);
+      const courierId = method === 'courier' && body.plan.courierId === undefined
+        ? previous.courier || null : body.plan.courierId;
+      const switching = method !== 'courier' || id(courierId) !== previous.courier;
+      if (activeBooking(order) && switching) {
         if (body.cancelledBooking !== true || out) fail('Confirm cancellation with the courier before switching.');
-        event('courier_booking_cleared', { method: 'courier', handler: order.courierBooking.courierName });
+        event('courier_booking_cleared', { method: 'courier', courier: order.courierBooking.courier, handler: order.courierBooking.courierName });
         order.courierBooking = undefined;
       }
+      const provider = method === 'courier' && courierId != null ? await activeCourier(courierId, session) : null;
+      order.deliveryCourier = provider?.courier;
       const person = method === 'company' ? await staffMember(owner || worker, owner ? 'owner' : 'worker', session) : null;
       if (method !== previous.method || previous.person !== id(person)) order.pickupLocationPhoto = null;
       order.pickupPlan = method;
@@ -154,7 +168,8 @@ export async function saveFulfillment(orderId, actor, body) {
       if (out) Object.assign(order.deliveryMovement, { owner: order.deliveryOwner, worker: order.deliveryWorker || undefined, handler: person.name });
       event('planned', { previousPlan: previous.method, plan: method, previousWorker: previous.worker || undefined,
         previousOwner: previous.owner || undefined, worker: worker || undefined, owner: owner || undefined,
-        handler: person?.name || method, note: out ? 'Physical transfer confirmed' : 'Delivery plan saved' });
+        previousCourier: previous.courier || undefined, courier: provider?.courier,
+        handler: person?.name || provider?.handler || method, note: out ? 'Physical transfer confirmed' : 'Delivery plan saved' });
     }
     if (body.details || body.driverInstructions !== undefined || order.deliveryDetails == null) {
       if ((body.details || body.driverInstructions !== undefined) && body.deliveryRevision !== (order.deliveryRevision || 0)) fail('Delivery details changed.');
@@ -180,11 +195,15 @@ export async function saveFulfillment(orderId, actor, body) {
     order.deliveryRevision = (order.deliveryRevision || 0) + 1;
     order.preparationMode = order.packingSentAt ? (id(order.deliveryWorker) === id(order.packingWorker) ? 'prepare_deliver' : 'prepare_only') : '';
     await order.save({ session });
-    await syncCourierPickupAlert(orderId, session);
+    await syncCourierPickupAlert(orderId, session, { reopened: body.manual === 'reopen' });
     if (body.handoff === true && body.manual === 'ready') {
+      const assigned = id(order.deliveryCourier);
+      if (assigned && body.courierId !== undefined && body.courierId !== assigned)
+        fail('Confirm handoff to the selected courier.');
+      const courierId = body.courierId ?? (assigned || undefined);
       await updateOrderMovement({ orderId, actor: admin, existingSession: session,
         body: { expectedRevision: order.reservationRevision, action: order.pickupPlan === 'collection' ? 'collected' : 'departed',
-          confirmedReceived: body.confirmedReceived, confirmedReady: true, handler: body.courierName, confirmedBooking: body.confirmedBooking } });
+          confirmedReceived: body.confirmedReceived, confirmedReady: true, courierId, confirmedBooking: body.confirmedBooking } });
     }
     return { orderId };
   });

@@ -96,6 +96,7 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
       if (path === '/orders/work-summary') return reply({ data: {} });
       if (path === '/orders' && method === 'GET') return reply({ data: [state.order], pagination: { page: 1, totalPages: 1, total: 1, limit: 20 } });
       if (path === '/packing/evidence/history' && method === 'GET') return reply({ data: { orderNumber: state.order.orderNumber, events: [] } });
+      if (path === '/couriers' && method === 'GET') return reply([]);
       if (path === `/packing/orders/${id}`) return reply({ data: packingSheet() });
       if (path === `/packing/orders/${id}/send` && method === 'POST') {
         const body = request.postDataJSON();
@@ -151,21 +152,25 @@ test("order delivery browser flow", { timeout: 120000 }, async (t) => {
     state.order.resolvedDelivery.details.address = 'Updated delivery address';
     state.order.resolvedDelivery.details.googleMapsUrl = '';
     await page.getByRole('button', { name: /^More actions for / }).click();
-    await page.getByRole('menuitem', { name: 'Copy courier message', exact: true }).click();
+    assert.equal(await page.getByRole('menuitem', { name: 'Copy courier message', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Copy message', exact: true }).count(), 0);
+    await page.getByRole('menuitem', { name: 'Share with courier', exact: true }).click();
+    await page.getByRole('dialog', {name: 'Share with courier'}).getByRole('button', {name: 'Copy message'}).click();
     await page.waitForFunction(() => window.__copies.length === 1);
     const message = await page.evaluate(() => window.__copies[0]);
     assert.match(message, /Updated delivery address/);
     assert.doesNotMatch(message, /Order-only address|LIVE-PROFILE-ADDRESS|Receiving hours/);
     assert.match(message, /within the client's operating hours/);
     assert.equal(await page.getByRole('dialog', { name: 'Delivery' }).count(), 0);
-    assert.equal(state.requests.filter(request => request.path === '/orders/' + id && request.method === 'GET').length, 1);
+    assert.equal(state.requests.filter(request => request.path === '/orders/' + id && request.method === 'GET').length, 2);
     assert.equal(state.requests.filter(request => request.method === 'PUT').length, 0);
   });
 
   await t.test('orders list reviews incomplete courier details before copying', async t => {
     const { page, state } = await fixture(t, { legacy: true, locationOnly: true, packing: true });
     await page.getByRole('button', { name: /^More actions for / }).click();
-    await page.getByRole('menuitem', { name: 'Copy courier message', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Share with courier', exact: true }).click();
+    await page.getByRole('button', {name: 'Review delivery details', exact: true}).click();
     const dialog = page.getByRole('dialog', { name: 'Delivery' });
     const copy = dialog.getByRole('button', { name: 'Save & Copy', exact: true });
     await copy.waitFor();

@@ -2,6 +2,20 @@
 
 Deploy the backend and frontend together with the new assignment flow disabled. Existing records do not need a bulk update. Internal order and customer notes stay private even before the new editor is enabled. Review any directions in those notes and enter only the shareable parts under driver instructions when arranging a trip.
 
+## Saved couriers
+
+Deploy both sides of the courier change together and refresh open admin tabs. Both fulfillment modes require a saved courier ID for a new booking or an unbooked courier handoff. Check **Admin → Couriers** for active providers. Admins can also add a provider while arranging a pickup.
+
+With fulfillment enabled, choose **External courier** in **Arrange fulfillment**. Select a provider or leave **Decide later**. This choice is visible to the packer by name. It can change until booking. A packer change keeps the delivery plan. A return or cancellation clears it.
+
+From **Orders**, use **Copy courier message** and the **WhatsApp** shortcut to contact the provider. Neither action confirms pickup. Once the provider agrees, use **Delivery options → Arrange pickup** during preparation or **Arrange pickup** once packed. Booking requires a saved destination. Handoff still requires completed packing and verified stock.
+
+An early booking stays out of the pickup queue while packing continues. A packed order with an existing booking moves straight to handoff without a pickup alert. Reopening packing, editing the destination, changing items or adjusting charges requires booking review. Check the revised details with the courier and choose **Keep booking** before handoff, or cancel with the courier and then clear the booking.
+
+An existing booking supplies the courier at handoff. To switch providers, confirm cancellation with the original provider and record it in the booking panel or when saving the new plan. If the booked provider was deactivated, review the arrangement and reactivate the provider or cancel the booking. Trips already out for delivery can still be received or returned.
+
+Older bookings retain their recorded name through handoff. Historical names are never automatically linked to directory records.
+
 ## Enable
 
 1. In Admin → Users, open each admin who personally delivers and check **Available for owner deliveries**. Leave worker access unchanged. A name in a delivery note does not assign a person.

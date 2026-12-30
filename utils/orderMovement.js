@@ -1,3 +1,4 @@
+import { bookedCourier, selectBookingCourier } from './courierIdentity.js';
 import { disputedDriver, activeBooking, clearPlan, deliveryPlan, fulfillmentEnabled, prepared, releaseProblem } from './fulfillmentState.js';
 import Order from '../models/orderModel.js';
 import OrderAllocation from '../models/orderAllocationModel.js';
@@ -97,7 +98,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     if (!actor.isAdmin) {
       if (!actor.isWorker || deliveryWorkerId(order) !== id(actor) || (deliveryIsOut(order) && disputedDriver(order))) reject('This delivery is no longer assigned to you.', 403);
       if (legacy || !['departed', 'delivered', 'returned'].includes(action)) reject('Only admins can make this delivery change.', 403);
-      if (['method', 'handler', 'deliveryCharge', 'extraFee', 'deliveredBy', 'adminToAdminNote', 'adminToClientNote'].some(key => Object.hasOwn(body, key))) reject('Workers can record delivery events only.', 400);
+      if (['method', 'handler', 'courierId', 'deliveryCharge', 'extraFee', 'deliveredBy', 'adminToAdminNote', 'adminToClientNote'].some(key => Object.hasOwn(body, key))) reject('Workers can record delivery events only.', 400);
       if (action === 'delivered' && !deliveryIsOut(order)) reject('Record Out for delivery before confirming customer receipt.');
       if (['delivered', 'returned'].includes(action) && deliveryIsOut(order) && order.deliveryMovement?.method !== 'company') reject('This delivery is being handled outside the worker delivery flow. Ask an admin to update it.');
     }
@@ -127,26 +128,27 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     if (suppliedHandler != null && (typeof suppliedHandler !== 'string' || suppliedHandler.trim().length > 120)) reject('Keep Handed to within 120 characters.', 400);
     let handler = suppliedHandler?.trim() || '';
     if (method !== undefined && !['courier', 'company', 'collection'].includes(method)) reject('Invalid delivery method.', 400);
-    let owner;
-    if (fulfillmentEnabled() && !out && ['departed','delivered','collected'].includes(action)) {
+    let owner, courier;
+    const starting = !out && ['departed', 'delivered', 'collected'].includes(action);
+    const booking = starting && activeBooking(order) ? order.courierBooking : null;
+    if (booking && (booking.reviewRequiredAt || order.pickupPlan !== 'courier' || driverId)) {
+      reject('Review the existing courier booking first.');
+    }
+    if (fulfillmentEnabled() && starting) {
       const plan = deliveryPlan(order);
       if (plan.owner) owner = await User.findOneAndUpdate({ _id: plan.owner, isAdmin: true, canDeliverAsOwner: true },
         { $inc: { staffRevision: 1 } }, { new: true, session });
       const bookNow = plan.method === 'courier' && !activeBooking(order) && body.confirmedBooking === true && actor.isAdmin;
-      const reason = releaseProblem(order, owner || driver, { courierName: bookNow || activeBooking(order) ? handler : '' });
+      const reason = releaseProblem(order, owner || driver, { bookNow });
       if (reason) reject(reason);
       if (method && method !== plan.method) reject('Review the current delivery method.');
       if (action === 'delivered' && !note.trim()) reject('Explain why receipt is being recorded without departure.', 400);
       method = plan.method;
       if ((method === 'collection') !== (action === 'collected')) reject('Use the action for the current delivery plan.');
-      if (method === 'courier') {
-        if (!activeBooking(order)) {
-          if (!bookNow || !handler) reject('Confirm the current booking first.');
-          order.deliveryHistory.push({ action: 'courier_booked', handler, method, actor: actor._id, actorName: actor.name });
-        } else handler = order.courierBooking.courierName;
-      } else handler = method === 'collection' ? 'Customer collection' : (owner || driver).name;
+      if (method !== 'courier') handler = method === 'collection' ? 'Customer collection' : (owner || driver).name;
     } else if (['returned', 'reshelved', 'corrected'].includes(action) || (action === 'delivered' && out)) {
       method = current?.method || (driverId ? 'company' : undefined);
+      courier = current?.courier;
       handler = current?.handler || (method === 'company' ? driver?.name || '' : '');
       if (action === 'delivered' && ((body.method && body.method !== method) || (suppliedHandler?.trim() && suppliedHandler.trim() !== handler))) reject('Delivery responsibility changed. Review the assigned delivery person before confirming.');
     } else {
@@ -171,7 +173,23 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
         }
       }
       if (method === 'collection') handler = 'Customer collection';
-      if (method === 'courier' && !handler) reject('Enter the courier name.', 400);
+    }
+    if (booking && method !== 'courier') reject('Cancel the courier booking before switching delivery methods.');
+    if (starting && method === 'courier') {
+      if (!actor.isAdmin) reject('Only admins can record courier pickups.', 403);
+      if (booking) {
+        if ((body.courierId !== undefined && body.courierId !== String(booking.courier || '')) ||
+            (handler && handler !== booking.courierName)) reject('Check the booked courier.');
+        ({ courier, handler } = await bookedCourier(booking, session));
+      } else {
+        const selected = await selectBookingCourier(order, body.courierId, session);
+        ({ courier, handler } = selected);
+        if (fulfillmentEnabled()) {
+          order.deliveryHistory.push({ action: 'courier_booked', ...selected, method, actor: actor._id, actorName: actor.name });
+        }
+      }
+    } else if (body.courierId !== undefined) {
+      reject('Only select a courier for a new courier handoff.', 400);
     }
     const rows = await OrderAllocation.find({ order: orderId }).session(session).lean();
     await lockSlotWrites(rows.filter(isReserved).map(row => row.slot), session);
@@ -217,7 +235,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
       // so shelf counts cannot treat dispatched cartons as stock still on shelves.
       if (!fulfillmentEnabled() && !order.packingSentAt) await OrderAllocation.updateMany({ order: orderId, $or: [{ status: 'Reserved' }, { status: { $exists: false } }] }, [{ $set: { pickedQty: '$qty', pickedAt: now, pickedBy: actor._id, pickProblem: false } }], { session });
       if (fulfillmentEnabled() && !out && method === 'courier') order.courierBooking = undefined;
-      const custody = { method, handler, worker: driverId || undefined, owner: order.deliveryOwner };
+      const custody = { method, courier, handler, worker: driverId || undefined, owner: order.deliveryOwner };
       if (action === 'departed') order.deliveryMovement = { ...custody, departedAt: now };
       else {
         if (!out) order.deliveryMovement = custody;
@@ -240,7 +258,7 @@ export async function updateOrderMovement({ orderId, actor, body, legacy = false
     // A pickup location stops being current as soon as custody changes.
     order.pickupLocationPhoto = null;
     const eventAction = method === 'collection' && action === 'delivered' ? 'collected' : action;
-    order.deliveryHistory.push({ action: eventAction, method, handler, worker: driverId || undefined, owner: owner?._id || current?.owner, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
+    order.deliveryHistory.push({ action: eventAction, method, courier, handler, worker: driverId || undefined, owner: owner?._id || current?.owner, actor: actor._id, actorName: actor.name, note: note.trim(), at: now });
     if (eventAction === 'delivered' && method === 'company') {
       const sourceKey = await recordWorkerWork({ order, type: 'delivered', worker: driverId, actor,
         event: order.deliveryHistory.at(-1), session, evidenceMode: proof?.mode });

@@ -75,6 +75,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
       if (path === `/user-prices/${workerId}` || path === "/price-rules") return reply({ data: [] });
       if (path === "/site-settings/maintenance-notice") return reply({ data: { enabled: false } });
       if (path === "/packing/workers") return reply({ data: [{ _id: workerId, name: "Worker Ahmed" }] });
+      if (admin && path === "/packing/evidence/history" && method === "GET") return reply({ data: { orderNumber: state.task.orderNumber, events: [] } });
       const deliveryTask = row => !admin && row.packedAt && row.preparationMode !== 'prepare_deliver' ? completedView(row) : ({ ...row, worker: row.preparationMode === 'prepare_deliver' ? row.worker : null, delivery: row.preparationMode === 'prepare_deliver' ? row.delivery : null, items: row.preparationMode === 'prepare_deliver' ? row.items : [], deliveryState: row.packedAt ? 'ready' : 'waiting', canAssign: row.status === 'Shipping', canDepart: Boolean(row.packedAt && row.preparationMode === 'prepare_deliver'), canDeliver: false, canReturn: false, canCorrect: false, readyReason: row.packedAt ? '' : 'Waiting for packing.' });
       if (path === '/packing/deliveries' && method === 'GET') {
         const rows = (state.boardRows || (state.task.sentAt ? [rebuild()] : [])).filter(row => row.preparationMode === 'prepare_deliver');
@@ -559,7 +560,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     assert.equal(state.task.status, 'Shipping');
     await page.goto(`${origin}/admin/orders`);
     await page.getByRole('link', { name: 'View packing', exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Confirm handoff', exact: true }).count(), 0);
     await page.goto(`${origin}/admin/orders/${orderId}/packing`);
     const edit = page.getByRole('button', { name: 'Edit order items', exact: true });
     await edit.waitFor(); assert.equal(await edit.isDisabled(), true);
@@ -608,7 +609,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     assert.deepEqual(state.invoice, originalInvoice);
   });
   for (const mobile of [false, true]) {
-    await t.test(`a packed order has one working Invoice action and refreshes to Deliver on ${mobile ? 'mobile' : 'desktop'}`, async t => {
+    await t.test(`a packed order has one working Invoice action and independent handoff on ${mobile ? 'mobile' : 'desktop'}`, async t => {
       const { page, state } = await fixture(t, { admin: true, mobile });
       state.task.packedAt = '2026-11-13T08:00:00.000Z';
       state.task.items[0].allocations[0].pickedQty = 10;
@@ -625,10 +626,11 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
       const saving = dialog.getByRole('button', { name: 'Creating...', exact: true });
       await saving.waitFor(); assert.equal(await saving.isDisabled(), true);
       assert.equal(state.writes.filter(write => write.action === 'create-invoice').length, 1);
-      assert.equal(await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 0);
+      const handoff = page.getByRole('button', { name: 'Confirm handoff', exact: true });
+      assert.equal(await handoff.isDisabled(), true);
       state.finishInvoice();
       await dialog.waitFor({ state: 'hidden' });
-      await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).waitFor();
+      await handoff.waitFor();
       await page.getByRole('button', { name: 'To invoice 0', exact: true }).waitFor();
       assert.equal(await invoice.count(), 0);
       assert.equal(await page.getByRole('button', { name: 'Record payment', exact: true }).count(), 0);
@@ -637,15 +639,15 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
       await page.keyboard.press('Escape');
       assert.equal(state.writes.filter(write => write.action === 'create-invoice').length, 1);
       assert.equal(state.task.status, 'Shipping');
-      await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).click();
-      const delivery = page.getByRole('dialog', { name: 'Mark out for delivery', exact: true });
-      await delivery.waitFor();
+      await handoff.click();
+      const delivery = page.getByRole('dialog', { name: 'Delivery', exact: true });
+      await delivery.getByRole('heading', { name: 'Confirm handoff', exact: true }).waitFor();
       await delivery.getByRole('button', { name: 'Close', exact: true }).click();
       await openOrderTool(page, 'Record payment');
       await page.getByRole('dialog', { name: 'Add payment', exact: true }).waitFor();
       await page.getByRole('dialog', { name: 'Add payment', exact: true }).getByRole('button', { name: 'Cancel', exact: true }).click();
       state.invoice.paymentStatus = 'Paid'; state.invoice.balanceDueMinor = 0; state.invoice.paidTotalMinor = 1000;
-      await page.reload(); await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).waitFor();
+      await page.reload(); await handoff.waitFor();
       assert.equal(await invoice.count(), 0);
       assert.equal(await page.getByRole('button', { name: 'Record payment', exact: true }).count(), 0);
     });
@@ -661,7 +663,8 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await dialog.getByText(state.invoiceError, { exact: true }).waitFor();
     assert.equal(state.invoice, undefined);
     assert.equal(state.task.status, 'Shipping');
-    assert.equal(await page.getByRole('button', { name: 'Mark out for delivery', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Confirm handoff', exact: true }).count(), 1);
+    assert.equal(state.writes.filter(write => write.action === 'departed').length, 0);
     state.invoiceError = '';
     await dialog.getByRole('button', { name: 'Create invoice', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
@@ -679,8 +682,10 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await dialog.waitFor(); await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     state.task.status = 'Shipping';
     await page.reload(); await page.getByRole('button', { name: 'Assign packing', exact: true }).waitFor();
-    await openOrderTool(page, 'Mark out for delivery');
-    await page.getByRole('dialog', { name: 'Mark out for delivery', exact: true }).getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Delivery', exact: true }).click();
+    const delivery = page.getByRole('dialog', { name: 'Delivery', exact: true });
+    await delivery.getByRole('heading', { name: 'Confirm handoff', exact: true }).waitFor();
+    await delivery.getByRole('button', { name: 'Close', exact: true }).click();
     state.task.sentAt = '2026-11-13T08:00:00.000Z';
     await page.reload(); await page.getByRole('link', { name: 'View packing', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Create invoice', exact: true }).count(), 0);
@@ -791,7 +796,7 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
         assert.equal(await row(number).getByText('Complete', { exact: true }).count(), 0);
       }
       await row('ORD-PACKED').getByRole('button', { name: 'Create invoice', exact: true }).waitFor();
-      await row('ORD-PAID-PACKED').getByRole('button', { name: 'Mark out for delivery', exact: true }).waitFor();
+      await row('ORD-PAID-PACKED').getByRole('button', { name: 'Confirm handoff', exact: true }).waitFor();
       await row('ORD-PAYMENT-PENDING').getByRole('group', { name: 'Billing', exact: true }).getByText('Partly paid', { exact: true }).waitFor();
       await row('ORD-PAYMENT-PENDING').getByRole('button', { name: 'Record payment', exact: true }).waitFor();
       await row('ORD-STOCK-PENDING').getByRole('group', { name: 'Stock', exact: true }).getByText('Pending', { exact: true }).waitFor();
@@ -1008,7 +1013,8 @@ test("worker packing browser interactions", { timeout: 120000 }, async t => {
     await page.getByRole('link', { name: 'Call recipient', exact: true }).waitFor();
     state.task.preparationMode = 'prepare_only'; state.task.delivery = null;
     await page.reload();
-    await page.getByText('Completed work · read only. Contact an admin about any corrections.', { exact: true }).waitFor();
+    await page.getByText('Contact an admin about any corrections.', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: /Mark packed|Confirm handoff|Confirm receipt/ }).count(), 0);
     assert.equal(await page.getByRole('button', { name: /Mark out for delivery|Mark delivered/ }).count(), 0);
     assert.equal(await page.getByText('Delivery contact', { exact: true }).count(), 0);
     assert.equal(await page.locator('a[href^="tel:"]').count(), 0);

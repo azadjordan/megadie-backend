@@ -1,3 +1,5 @@
+import courierRoutes from '../routes/courierRoutes.js';
+import Courier from '../models/courierModel.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
@@ -33,6 +35,7 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
     app.use(cors({ origin: frontend, credentials: true }));
   }
   app.use(express.json(), cookieParser());
+  app.use('/api/couriers', courierRoutes);
   app.use('/api/users', userRoutes);
   app.use('/api/site-settings', siteSettingsRoutes);
   app.use('/api/orders', orderRoutes);
@@ -47,6 +50,10 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
 
   const makeUser = (name, flags = {}) => User.create({ name, email: name + '@test.invalid', phoneNumber: name, password: 'test-password', approvalStatus: 'Approved', ...flags });
   const admin = await makeUser('Admin', { isAdmin: true });
+  const couriers = {};
+  for (const name of ['Courier A','Courier B','Courier C','Test']) {
+    couriers[name] = (await Courier.create({ name, createdBy: admin._id, updatedBy: admin._id })).id;
+  }
   const otherAdmin = await makeUser('Owner', { isAdmin: true });
   const worker = await makeUser('Packer', { isWorker: true });
   const driver = await makeUser('Driver', { isWorker: true });
@@ -115,10 +122,14 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
   assert.ok(messages[0].endsWith('/admin/orders?pickup=' + order.id));
 
   const beforeBooking = await read(order.id);
-  const book = { action: 'book', courierName: 'Courier A', expectedRevision: beforeBooking.version };
+  await save(order.id, { action:'book', courierName:'Forged' }, {status:400});
+  await save(order.id, { action:'book', courierId:new mongoose.Types.ObjectId().toString() }, {status:409});
+  const book = { action: 'book', courierId: couriers['Courier A'], courierName: 'Forged', expectedRevision: beforeBooking.version };
   await save(order.id, book, { actor: worker, status: 403 });
   const booked = await save(order.id, book);
   assert.equal(booked.state, 'booked');
+  assert.equal(booked.booking.courier, couriers['Courier A']);
+  assert.equal(booked.booking.courierName,'Courier A');
   assert.equal(booked.nextAction, 'handoff');
   assert.ok((await request('/orders?work=toDeliver')).some(row => row._id === order.id));
   assert.equal(booked.booking.bookedByName, 'Admin');
@@ -145,7 +156,7 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
   assert.equal(messages.length, 2);
 
   await request('/orders/' + order.id + '/movement', { body: {
-    action: 'departed', method: 'courier', handler: 'Courier B', confirmedReady: true, expectedRevision: (await read(order.id)).version,
+    action: 'departed', method: 'courier', courierId: couriers['Courier B'], confirmedReady: true, expectedRevision: (await read(order.id)).version,
   } });
   assert.equal((await read(order.id)).state, '');
   await dispatchCourierPickupNotifications({ send });
@@ -186,11 +197,10 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
     await dialog.getByRole('heading', { name: 'Needs courier pickup' }).waitFor();
     await dialog.getByRole('button', { name: 'Copy courier message', exact: true }).click();
     assert.equal((await read(legacy.id)).state, 'needs_pickup');
-    await dialog.getByLabel('Courier company').fill('Courier B');
+    await dialog.getByRole('button', {name:'Select Courier B'}).click();
     await dialog.getByRole('button', { name: 'Confirm pickup booked', exact: true }).click();
     await dialog.getByRole('heading', { name: 'Confirm handoff' }).waitFor();
-    await dialog.getByLabel('Courier name').waitFor();
-    assert.equal(await dialog.getByLabel('Courier name').inputValue(), 'Courier B');
+    await dialog.getByText('Booked with Courier B').waitFor();
     assert.equal((await request('/orders/' + legacy.id + '/movement')).isOut, false);
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await page.getByRole('button', { name: 'Courier pickup 1', exact: true }).waitFor();
@@ -217,6 +227,7 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
     const departed = await request('/orders/' + legacy.id + '/movement');
     assert.equal(departed.isOut, true);
     assert.equal(departed.movement.handler, 'Courier B');
+    assert.equal(departed.movement.courier, couriers['Courier B']);
     await dialog.getByRole('button', { name: 'Confirm receipt', exact: true }).click();
     await dialog.getByRole('heading', { name: 'Delivery history', exact: true }).waitFor();
     assert.equal((await request('/orders/' + legacy.id)).status, 'Delivered');

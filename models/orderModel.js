@@ -44,6 +44,7 @@ const orderSchema = new mongoose.Schema(
     packingWorker: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
     // Missing on legacy orders; explicit null means delivery is unassigned.
     deliveryWorker: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
+    deliveryCourier: { type: mongoose.Schema.Types.ObjectId, ref: 'Courier' },
     deliveryOwner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     manualPreparationAt: Date,
     pickupPhotoRevision: { type: Number, select: false },
@@ -51,6 +52,7 @@ const orderSchema = new mongoose.Schema(
     driverInstructions: { type: String, maxlength: 1000 },
     pickupPlan: { type: String, enum: ['courier', 'company', 'collection', 'undecided'] },
     courierBooking: { type: new mongoose.Schema({
+      courier: { type: mongoose.Schema.Types.ObjectId, ref: 'Courier' },
       courierName: String, bookedAt: Date, reviewRequiredAt: Date, bookedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, bookedByName: String,
     }, { _id: false }), select: false },
     courierPickupAlert: { type: new mongoose.Schema({
@@ -146,6 +148,7 @@ const orderSchema = new mongoose.Schema(
 
     deliveryMovement: { type: new mongoose.Schema({
       method: { type: String, enum: ["courier", "company", "collection"] },
+      courier: { type: mongoose.Schema.Types.ObjectId, ref: 'Courier' },
       handler: { type: String, trim: true, maxlength: 120 },
       worker: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
       owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -156,9 +159,11 @@ const orderSchema = new mongoose.Schema(
     deliveryHistory: { type: [{
       action: { type: String, enum: ["planned", "manual_ready", "manual_reopened", "destination", "assigned", "departed", "delivered", "collected", "returned", "reshelved", "corrected", "courier_booked", "courier_booking_cleared", "courier_booking_confirmed"] },
       method: { type: String, enum: ["courier", "company", "collection"] },
+      courier: { type: mongoose.Schema.Types.ObjectId, ref: 'Courier' },
       handler: String,
       worker: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
       owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      previousCourier: { type: mongoose.Schema.Types.ObjectId, ref: 'Courier' },
       previousOwner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
       previousPlan: String,
       plan: String,
@@ -267,6 +272,15 @@ orderSchema.pre("validate", function (next) {
     next(err);
   }
 });
+
+// Packing views need the planned courier and older bookings that predate assignments.
+// Selecting the entire booking alongside a populated child collides in an inclusive projection.
+orderSchema.query.withCourierHandoff = function () {
+  this.select(this.selectedInclusively()
+    ? 'deliveryCourier courierBooking.courier courierBooking.courierName courierBooking.bookedAt courierBooking.reviewRequiredAt'
+    : '+courierBooking');
+  return this.populate('deliveryCourier courierBooking.courier', 'name isActive');
+};
 
 /* ========== Serialization ========== */
 orderSchema.set("toJSON", {

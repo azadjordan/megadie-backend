@@ -35,7 +35,14 @@ const booked = { $and: [
   ] },
 ] };
 
-export const canKeepCourierBookingExpression = { $and: [ready, planned, booked] };
+// Optional booking during preparation never creates pickup work or an alert.
+const early = fulfillmentEnabled() ? { $and: [
+  { $eq: ['$status', 'Shipping'] }, planned, awaitingDeparture, absent('$packedAt'),
+  absent('$stockFinalizedAt'), absent('$deliveryOwner'), { $not: [hasDriver] },
+  { $not: [returnOnHoldExpression] },
+] } : false;
+const consistent = { $or: [absent('$deliveryCourier'), { $eq: ['$deliveryCourier', '$courierBooking.courier'] }] };
+export const canKeepCourierBookingExpression = { $and: [planned, booked, consistent, { $or: [ready, early] }] };
 
 // A returned carton uses the existing redelivery flow. A carton that was
 // reshelved and packed again can start a new courier pickup.
@@ -48,6 +55,7 @@ export const courierPickupStateExpression = { $switch: { branches: [
     $cond: [{ $and: [canKeepCourierBookingExpression, absent('$courierBooking.reviewRequiredAt')] }, 'booked', 'review_booking'],
   } },
   { case: { $and: [ready, planned] }, then: 'needs_pickup' },
+  ...(fulfillmentEnabled() ? [{ case: early, then: 'can_book' }] : []),
   ...(!fulfillmentEnabled() ? [{ case: { $and: [ready, absent('$pickupPlan')] }, then: 'review_plan' }] : []),
 ], default: '' } };
 
@@ -64,6 +72,7 @@ export const adminDeliveryActionExpression = { $switch: { branches: [
   { case: { $and: [shipping, absent('$stockFinalizedAt'), held, absent('$deliveryMovement.returnedAt')] }, then: 'receipt' },
   { case: { $eq: ['$courierPickupState', 'review_plan'] }, then: 'choose_method' },
   { case: { $eq: ['$courierPickupState', 'needs_pickup'] }, then: 'arrange_pickup' },
+  ...(fulfillmentEnabled() ? [{ case: absent('$packedAt'), then: 'details' }] : []),
   { case: { $and: [readyForHandoff, { $or: [exists('$packedAt'), held] }] }, then: 'handoff' },
   { case: { $and: [readyForHandoff, absent('$packingSentAt')] }, then: 'manual_handoff' },
 ], default: 'details' } };

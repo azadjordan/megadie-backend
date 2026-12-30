@@ -25,6 +25,8 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
       const headers = { 'access-control-allow-origin': origin, 'access-control-allow-credentials': 'true', 'access-control-allow-headers': 'content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS' };
       const reply = (body, status = 200) => route.fulfill({ status, headers, contentType: 'application/json', body: JSON.stringify(body) });
       if (method === 'OPTIONS') return route.fulfill({ status: 204, headers });
+      if (path === '/packing/evidence/history' && method === 'GET') return reply({ data: { orderNumber: state.order.orderNumber, events: [] } });
+      if (path === '/couriers' && method === 'GET') return reply(['A','B'].map(key => ({_id:key,name:'Courier '+key,isActive:true})));
       if (path === '/users/account/profile') return reply({ data: { ...profile, ...metadata() } });
       if (path === '/users/session/activity') return reply({ data: metadata() });
       if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
@@ -43,7 +45,7 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
         const at = new Date().toISOString();
         const assigned = state.view.deliveryWorker;
         const actualMethod = assigned ? 'company' : body.method;
-        const actualHandler = assigned ? assigned.name : body.handler;
+        const actualHandler = assigned ? assigned.name : body.courierId ? 'Courier ' + body.courierId : body.handler;
         if (body.action === 'departed') { state.view.movement = { method: actualMethod, handler: actualHandler, departedAt: at }; state.view.isOut = true; state.view.holdsGoods = true; }
         if (body.action === 'returned') { state.view.movement.returnedAt = at; state.view.isOut = false; }
         if (body.action === 'reshelved') { state.view.movement.slotsReturnedAt = at; state.view.holdsGoods = false; }
@@ -123,25 +125,24 @@ test('delivery movement browser flow', { timeout: 120000 }, async t => {
     await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes[0].handler, name); assert.equal(state.writes[0].method, 'company'); assert.equal(state.view.isOut, true);
   });
-  await t.test('courier requires its own name and switching choices clears stale input', async t => {
+  await t.test('courier requires a saved record and switching choices clears stale input', async t => {
     const { dialog, state } = await fixture(t, { unassigned: true });
     const select = dialog.getByRole('combobox', { name: 'Delivery method', exact: true });
     const confirm = dialog.getByRole('button', { name: 'Mark out for delivery', exact: true });
     await select.selectOption('azad'); await select.selectOption('courier');
-    const input = dialog.getByLabel('Courier name', { exact: true });
-    assert.equal(await input.inputValue(), ''); assert.equal(await confirm.isDisabled(), true);
-    await input.fill('   '); assert.equal(await confirm.isDisabled(), true);
-    await input.fill('Courier A'); assert.equal(await confirm.isDisabled(), false);
+    assert.equal(await confirm.isDisabled(), true);
+    await dialog.getByRole('button',{name:'Select Courier A'}).click();
+    assert.equal(await confirm.isDisabled(), false);
     await select.selectOption('momani'); assert.equal(await dialog.getByRole('textbox').count(), 0);
     await confirm.click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
     assert.equal(state.writes[0].handler, 'Momani'); assert.equal(state.writes[0].method, 'company');
   });
-  await t.test('courier choice submits its required name', async t => {
+  await t.test('courier choice submits only its ID', async t => {
     const { dialog, state } = await fixture(t, { unassigned: true });
     await dialog.getByRole('combobox', { name: 'Delivery method', exact: true }).selectOption('courier');
-    await dialog.getByLabel('Courier name', { exact: true }).fill('Courier B');
+    await dialog.getByRole('button',{name:'Select Courier B'}).click();
     await dialog.getByRole('button', { name: 'Mark out for delivery', exact: true }).click(); await dialog.getByRole('heading', { name: 'Confirm receipt' }).waitFor();
-    assert.equal(state.writes[0].handler, 'Courier B'); assert.equal(state.writes[0].method, 'courier');
+    assert.equal(state.writes[0].courierId, 'B'); assert.equal(state.writes[0].handler, undefined); assert.equal(state.writes[0].method, 'courier');
   });
   await t.test('an older company departure completes using its recorded name without asking for an owner', async t => {
     const { dialog, state } = await fixture(t, { out: true, unassigned: true, legacyCompany: true });

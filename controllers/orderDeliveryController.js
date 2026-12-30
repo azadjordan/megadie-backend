@@ -88,8 +88,8 @@ export const getOrderFulfillmentSheet = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
   requireId(req.params.id, res);
   const order = await Order.findById(req.params.id)
-    .select("user orderNumber orderItems.product orderItems.sku orderItems.qty status stockFinalizedAt deliveryDetails deliveryRevision assignedTo preparationMode packingSentAt deliveryMovement stockReturn packedAt manualPreparationAt pickupPlan deliveryWorker deliveryOwner +courierBooking")
-    .populate("deliveryWorker", "name isWorker").populate("deliveryOwner", "name isAdmin canDeliverAsOwner")
+    .select("user orderNumber orderItems.product orderItems.sku orderItems.qty status stockFinalizedAt deliveryDetails deliveryRevision assignedTo preparationMode packingSentAt deliveryMovement stockReturn packedAt manualPreparationAt pickupPlan deliveryWorker deliveryOwner")
+    .withCourierHandoff().populate("deliveryWorker", "name isWorker").populate("deliveryOwner", "name isAdmin canDeliverAsOwner")
     .populate("user", "name phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes deliveryContactName deliveryPhoneNumber")
     .lean();
   if (!order) { res.status(404); throw new Error("Order not found."); }

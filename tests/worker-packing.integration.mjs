@@ -1,3 +1,4 @@
+import Courier from '../models/courierModel.js';
 // Explicit disposable local replica set only. Never imports server.js or loads .env.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -34,6 +35,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
   await InventoryMovement.createCollection();
   const makeUser = (name, values = {}) => User.create({ name, email: `${name}@test.invalid`, phoneNumber: name, password: "test-password", approvalStatus: "Approved", ...values });
   const admin = await makeUser("Admin", { isAdmin: true });
+  const courier = await Courier.create({ name: 'Courier', createdBy: admin._id, updatedBy: admin._id });
   const worker = await makeUser("Worker", { isWorker: true });
   const other = await makeUser("Other", { isWorker: true });
   const customer = await makeUser("Client");
@@ -515,7 +517,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     expectOK(await action(f, "pick", { allocationId: f.allocationId, pickedQty: 10 }));
     expectOK(await action(f, "packed"));
     await Order.updateOne({ _id: f.order._id }, { $set: { invoice: new mongoose.Types.ObjectId() } });
-    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } }));
+    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", courierId: courier.id } }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 10);
     assert.deepEqual(await countAt(), counted);
@@ -548,7 +550,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
   await t.test("packed gate, admin reopen and delivery/finalization work exactly once", async () => {
     const f = await fixture(); expectOK(await send(f));
     assert.equal((await action(f, "packed")).status, 409);
-    assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } })).status, 409);
+    assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", courierId: courier.id } })).status, 409);
     expectOK(await action(f, "pick", { allocationId: f.allocationId, pickedQty: 10 }));
     expectOK(await action(f, "packed"));
     assert.equal((await action(f, "correct", { allocationId: f.allocationId, pickedQty: 0, confirmedReturn: true })).status, 409);
@@ -557,7 +559,7 @@ test("worker packing with a disposable local replica set", { skip: !uri, timeout
     assert.equal((await OrderAllocation.findById(f.allocation._id)).pickedQty, 10);
     expectOK(await action(f, "packed"));
     await Order.updateOne({ _id: f.order._id }, { $set: { invoice: new mongoose.Types.ObjectId() } });
-    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", deliveredBy: "Courier" } }));
+    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: "PUT", body: { method: "courier", courierId: courier.id } }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     expectOK(await api(`/orders/${f.order._id}/allocations/finalize`, { method: "POST", body: {} }));
     assert.equal((await SlotItem.findOne({ product: f.productId, slot: f.slots[0]._id })).qty, 10);

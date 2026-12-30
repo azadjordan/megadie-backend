@@ -18,9 +18,9 @@ const reject = (message, code = 409) => { throw new ReservationError(message, co
 const workerInfo = user => user ? { id: id(user), name: user.name, enabled: Boolean(user.isWorker) } : null;
 
 async function load(orderId, actor, session = null) {
-  const order = await Order.findById(orderId).select('+reservationRevision +courierBooking')
+  const order = await Order.findById(orderId).select('+reservationRevision')
     .populate('user', 'name deliveryContactName deliveryPhoneNumber phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes')
-    .populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean();
+    .withCourierHandoff().populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean();
   if (!order || !canReadDelivery(order, actor)) reject('This delivery is no longer available to your account.', actor.isAdmin ? 404 : 403);
   return order;
 }

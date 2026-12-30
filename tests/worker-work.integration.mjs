@@ -1,3 +1,4 @@
+import Courier from '../models/courierModel.js';
 // Explicit disposable localhost replica set only. Does not load .env/server.js.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -30,6 +31,7 @@ test('private work history, durable credit, expiry and corrections', { skip: !ur
   await Promise.all([WorkerWork.createIndexes(), OrderAllocation.createIndexes(), Quote.createCollection(), Invoice.createCollection(), Payment.createCollection()]);
   const makeUser = (name, fields = {}) => User.create({ name, email: name + '@test.invalid', phoneNumber: name, password: 'test-password', approvalStatus: 'Approved', ...fields });
   const admin = await makeUser('Owner', { isAdmin: true });
+  const courier = await Courier.create({ name: 'Courier', createdBy: admin._id, updatedBy: admin._id });
   const packer = await makeUser('Packer', { isWorker: true }), driver = await makeUser('Driver', { isWorker: true }), outsider = await makeUser('Other', { isWorker: true });
   const customer = await makeUser('Grand', { address: 'PRIVATE ADDRESS', deliveryPhoneNumber: '+971509999999', deliveryGoogleMapsUrl: 'https://maps.google.com/?q=private' });
   const app = express(); app.use(express.json(), cookieParser()); app.use('/api/packing', packingRoutes); app.use('/api/orders', orderRoutes); app.use(errorHandler);
@@ -221,7 +223,7 @@ test('private work history, durable credit, expiry and corrections', { skip: !ur
       assert.equal((await move(f, method === 'courier' ? 'departed' : 'collected', admin, { method, handler: 'External courier' })).status, 409);
       ok(await api(`/packing/deliveries/${f.order._id}/assignment`, admin, 'POST', { workerId: null, expectedRevision: revision }));
       if (method === 'courier') {
-        ok(await move(f, 'departed', admin, { method, handler: 'External courier' }));
+        ok(await move(f, 'departed', admin, { method, courierId: courier.id }));
         assert.equal((await api(`/packing/deliveries/${f.order._id}`, driver)).status, 403);
         assert.equal((await api(`/packing/deliveries/${f.order._id}/movement`, driver, 'POST', { action: 'delivered', expectedRevision: (await task(f)).version, confirmedReceived: true })).status, 403);
         assert.equal((await Order.findById(f.order._id)).status, 'Shipping');

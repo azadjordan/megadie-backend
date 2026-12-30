@@ -57,10 +57,10 @@ async function allocationsFor(orderId, session) {
 // The optional snapshot is internal, batch-loaded input for the worker list.
 // Access and readiness checks below are shared with individual task reads.
 export async function getPackingView(orderId, actor, session = null, snapshot = null) {
-  const order = snapshot?.order || await Order.findOne({ _id: orderId, ...(actor.isAdmin ? {} : { packingWorker: actor._id, packingSentAt: { $ne: null } }) }).select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory +courierBooking")
+  const order = snapshot?.order || await Order.findOne({ _id: orderId, ...(actor.isAdmin ? {} : { packingWorker: actor._id, packingSentAt: { $ne: null } }) }).select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory")
     .populate("user", actor.isAdmin ? "name phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes deliveryContactName deliveryPhoneNumber" : "name")
     .populate("packingWorker", "name isWorker isAdmin")
-    .populate('deliveryWorker', 'name isWorker').populate('deliveryOwner', 'name isAdmin canDeliverAsOwner')
+    .withCourierHandoff().populate('deliveryWorker', 'name isWorker').populate('deliveryOwner', 'name isAdmin canDeliverAsOwner')
     .populate("packedBy", "name").session(session).lean();
   if (!actor.isAdmin && (!order || order.status !== 'Shipping')) return getWorkerWorkOrder(orderId, actor, { session, version: order?.reservationRevision || 0, status: order?.status });
   if (!order) throw new ReservationError("Packing order is no longer available to this account.", 404);
@@ -331,7 +331,7 @@ export async function changePacking({ orderId, actor, expectedRevision, action, 
       await order.save({ session });
     }
     await recomputeAllocationStatus(orderId, session);
-    if (order.pickupPlan && ['packed', 'reopen'].includes(action)) await syncCourierPickupAlert(orderId, session);
+    if (order.pickupPlan && ['packed', 'reopen'].includes(action)) await syncCourierPickupAlert(orderId, session, { reopened: action === 'reopen' });
     return getPackingView(orderId, current, session);
   });
 }

@@ -1,3 +1,4 @@
+import Courier from '../models/courierModel.js';
 // Explicit disposable local replica set only. Never imports server.js or loads .env.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -37,6 +38,10 @@ test("delivery movement with a disposable local replica set", { skip: !uri, time
   await WorkerWork.createIndexes();
   const makeUser = (name, values = {}) => User.create({ name, email: `${name}@test.invalid`, phoneNumber: name, password: "test-password", approvalStatus: "Approved", ...values });
   const admin = await makeUser("Admin", { isAdmin: true });
+  const couriers = {};
+  for (const name of ['Courier A','Courier B','Courier C','Test']) {
+    couriers[name] = (await Courier.create({ name, createdBy: admin._id, updatedBy: admin._id })).id;
+  }
   const worker = await makeUser("Worker", { isWorker: true });
   const other = await makeUser("Other", { isWorker: true });
   const customer = await makeUser("Client");
@@ -74,7 +79,8 @@ test("delivery movement with a disposable local replica set", { skip: !uri, time
 
   const movement = async f => (await api(`/orders/${f.order._id}/movement`)).body.data;
   async function move(f, body = {}, version) {
-    return api(`/orders/${f.order._id}/movement`, { method: 'POST', body: { expectedRevision: version ?? (await movement(f)).version, action: 'departed', method: 'courier', handler: 'Courier A', confirmedReady: true, confirmedReceived: true, confirmedReturn: true, ...body } });
+    return api(`/orders/${f.order._id}/movement`, { method: 'POST', body: { expectedRevision: version ?? (await movement(f)).version, action: 'departed', method: 'courier',
+      courierId: (!Object.hasOwn(body,'method') && ['departed','delivered'].includes(body.action || 'departed')) ? couriers['Courier A'] : undefined, confirmedReady: true, confirmedReceived: true, confirmedReturn: true, ...body } });
   }
   await t.test('courier pickup holds stock and stays unfinished; receipt independently completes delivery', async () => {
     const f = await fixture(), before = await SlotItem.find({ product: f.productId }).lean();
@@ -143,8 +149,9 @@ test("delivery movement with a disposable local replica set", { skip: !uri, time
       assert.deepEqual(await OrderAllocation.find({ order: f.order._id }).lean(), allocations);
     }
     assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: 'PUT', body: { deliveredBy: 'External courier' } })).status, 400);
-    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: 'PUT', body: { method: 'courier', deliveredBy: 'External courier' } }));
-    assert.equal((await movement(f)).deliveredBy, 'External courier');
+    assert.equal((await api(`/orders/${f.order._id}/deliver`, { method: 'PUT', body: { method: 'courier', deliveredBy: 'External courier' } })).status,400);
+    expectOK(await api(`/orders/${f.order._id}/deliver`, { method: 'PUT', body: { method: 'courier', courierId: couriers['Courier A'] } }));
+    assert.equal((await movement(f)).deliveredBy, 'Courier A');
   });
   await t.test('an owner choice cannot override an assigned worker and normal worker delivery retains credit', async () => {
     const f = await fixture(); await Order.updateOne({ _id: f.order._id }, { $set: { deliveryWorker: worker._id, deliveryDetails: { address: 'Worker delivery destination' } } });
@@ -285,7 +292,7 @@ test("delivery movement with a disposable local replica set", { skip: !uri, time
   });
   await t.test('concurrent departures commit once and stale updates cannot overwrite movement', async () => {
     const f = await fixture(), revision = (await movement(f)).version;
-    const results = await Promise.all([move(f, { handler: 'First' }, revision), move(f, { handler: 'Second' }, revision)]);
+    const results = await Promise.all([move(f, { courierId: couriers['Courier A'] }, revision), move(f, { courierId: couriers['Courier B'] }, revision)]);
     assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
     assert.equal((await movement(f)).history.length, 1);
     assert.equal((await move(f, { action: 'delivered' }, revision)).status, 409);

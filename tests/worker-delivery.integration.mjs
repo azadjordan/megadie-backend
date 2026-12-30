@@ -1,3 +1,4 @@
+import Courier from '../models/courierModel.js';
 // Explicit disposable local replica set only. Never imports server.js or loads .env.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -301,6 +302,7 @@ test("worker delivery assignments with an isolated replica set", { skip: !uri, t
     expectOK(await move(f, 'delivered', other));
   });
   await t.test('worker assignment and a destination are optional for owner, courier and customer collection methods', async () => {
+    const courier = await Courier.create({ name:'Courier A', createdBy:admin._id, updatedBy:admin._id });
     for (const [method, handler] of [['company', 'Azad'], ['company', 'Momani'], ['courier', 'Courier A'], ['collection', '']]) {
       const f = await fixture();
       await Order.updateOne({ _id: f.order._id }, { $set: { deliveryDetails: { address: '' }, deliveryWorker: null } });
@@ -308,7 +310,7 @@ test("worker delivery assignments with an isolated replica set", { skip: !uri, t
       assert.equal(d.readyReason, ''); assert.equal(d.canDepart, false);
       const general = (await api(`/orders/${f.order._id}/movement`)).body.data;
       assert.equal(general.departureReadyReason, '');
-      expectOK(await api(`/orders/${f.order._id}/movement`, { method: 'POST', body: { action: method === 'collection' ? 'collected' : 'departed', method, handler, expectedRevision: general.version, confirmedReady: true, confirmedReceived: true } }));
+      expectOK(await api(`/orders/${f.order._id}/movement`, { method: 'POST', body: { action: method === 'collection' ? 'collected' : 'departed', method, ...(method === 'courier' ? { courierId:courier.id } : { handler }), expectedRevision: general.version, confirmedReady: true, confirmedReceived: true } }));
     }
   });
   await t.test('disabled targets, stale destination changes and a missing location cannot be bypassed', async () => {

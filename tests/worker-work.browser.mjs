@@ -261,7 +261,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+iR1sAAAAASUVORK5CYII=', 'base64');
     async function pick(button, capture, name) {
       const pending = page.waitForEvent('filechooser');
-      const section = dialog.getByRole('group', { name: capture ? 'Packed carton' : 'Products and quantities' });
+      const section = dialog.getByRole('group', { name: capture ? 'Packed & Labelled Carton' : 'Products and quantities' });
       await section.getByRole('button', { name: button, exact: true }).click();
       const chooser = await pending;
       assert.equal(await chooser.element().getAttribute('capture'), capture);

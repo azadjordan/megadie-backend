@@ -37,7 +37,7 @@ export const adminListWorkExpression = work => {
 };
 
 // Compare IDs in the aggregation so filtering and counting happen before pagination.
-function deliveryBlocked(staff) {
+function deliveryBlocked(staff, couriers) {
   const driver = { $cond: [and({ $eq: [{ $type: '$deliveryWorker' }, 'missing'] }, published,
     { $eq: ['$preparationMode', 'prepare_deliver'] }), '$packingWorker', value('$deliveryWorker')] };
   const owner = value('$deliveryOwner');
@@ -47,14 +47,19 @@ function deliveryBlocked(staff) {
     and({ $eq: [driver, null] }, { $in: [owner, staff.filter(s => s.isAdmin && s.canDeliverAsOwner).map(s => s._id)] }),
   ] });
   const external = and({ $eq: [owner, null] }, { $eq: [driver, null] }, { $in: ['$pickupPlan', ['courier','collection']] });
-  return and(shipping, not(returnOnHoldExpression), not(finalized), not(out), { $or: [packed, held] },
-    not(and(packed, allocated, { $or: [published, exists('$manualPreparationAt')] }, { $or: [company, external] })));
+  const provider = value('$deliveryCourier', value('$courierBooking.courier'));
+  const unavailable = and({ $eq: ['$pickupPlan', 'courier'] }, { $ne: [provider, null] },
+    not({ $in: [provider, couriers.filter(c => c.isActive).map(c => c._id)] }));
+  return and(shipping, not(returnOnHoldExpression), not(finalized), not(out), { $or: [
+    unavailable, and({ $or: [packed, held] },
+      not(and(packed, allocated, { $or: [published, exists('$manualPreparationAt')] }, { $or: [company, external] }))),
+  ] });
 }
 
-export function adminOrderListPipeline(filter = {}, staff = []) {
+export function adminOrderListPipeline(filter = {}, staff = [], couriers = []) {
   return [
     { $match: filter },
-    { $project: { deliveryBlocked: fulfillmentEnabled() ? deliveryBlocked(staff) : { $literal: false }, _id: 1, createdAt: 1, status: 1, stockReturn: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
+    { $project: { deliveryBlocked: fulfillmentEnabled() ? deliveryBlocked(staff, couriers) : { $literal: false }, _id: 1, createdAt: 1, status: 1, stockReturn: 1, courierBooking: 1, courierPickupState: courierPickupStateExpression, allocationStatus: 1, invoice: 1, deliveryMovement: 1, packingSentAt: 1, packedAt: 1, stockFinalizedAt: 1, 'orderItems.product': 1, 'orderItems.qty': 1, 'packingHelp.product': 1, 'packingHelp.resolvedAt': 1 } },
     { $set: { deliveryAction: adminDeliveryActionExpression } },
     { $set: { _listHelpProducts: { $cond: [and(shipping, published, not(finalized), not(returnOnHoldExpression)), { $setUnion: [
       { $map: { input: { $filter: { input: value('$packingHelp', []), as: 'request', cond: { $eq: [value('$$request.resolvedAt'), null] } } }, as: 'request', in: '$$request.product' } }, [],

@@ -262,8 +262,8 @@ export async function getWorkerWorkOrder(orderId, actor, { session = null, versi
   const card = await withPickedHistory(grouped, actor._id, session);
   const current = fulfillmentEnabled() && records.some(row => row.active && row.type === 'packed')
     ? await Order.findOne({ _id: orderId, status: 'Shipping', packingWorker: actor._id, packedAt: { $ne: null }, 'stockReturn.task': null })
-      .select('packingWorker packingSentAt preparationMode deliveryOwner deliveryWorker deliveryMovement pickupPlan +courierBooking')
-      .populate('packingWorker deliveryWorker','name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean() : null;
+      .select('packingWorker packingSentAt preparationMode deliveryOwner deliveryWorker deliveryMovement pickupPlan')
+      .withCourierHandoff().populate('packingWorker deliveryWorker','name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner').session(session).lean() : null;
   const handoff = current && !current.deliveryMovement?.departedAt ? packingInstruction(current, actor) : '';
   return { ...card, ...(handoff ? { handoff } : {}), scope: 'recent-work', version: Math.max(version, card.version), status: status || 'Completed',
     worker: null, canAssign: false, canDepart: false, canDeliver: false, canReturn: false, canCorrect: false, readyReason: '',

@@ -1,3 +1,5 @@
+import courierRoutes from '../routes/courierRoutes.js';
+import Courier from '../models/courierModel.js';
 import cors from 'cors';
 import siteSettingsRoutes from '../routes/siteSettingsRoutes.js';
 import { chromium } from 'playwright';
@@ -35,6 +37,10 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
   await InventoryMovement.createCollection();
   const makeUser = (name, values = {}) => User.create({ name, email: `${name}@test.invalid`, phoneNumber: name, password: "test-password", approvalStatus: "Approved", ...values });
   const admin = await makeUser("Admin", { isAdmin: true });
+  const couriers = {};
+  for (const name of ['Courier A','Courier B','Courier C','Test']) {
+    couriers[name] = (await Courier.create({ name, createdBy: admin._id, updatedBy: admin._id })).id;
+  }
   const worker = await makeUser("Worker", { isWorker: true });
   const other = await makeUser("Other", { isWorker: true });
   const customer = await makeUser("Client");
@@ -42,6 +48,7 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
   if (process.env.FULFILLMENT_FRONTEND) app.use(cors({origin:process.env.FULFILLMENT_FRONTEND, credentials:true}));
   app.use('/api/site-settings', siteSettingsRoutes);
   app.use(express.json(), cookieParser());
+  app.use('/api/couriers', courierRoutes);
   app.use("/api/packing", packingRoutes); app.use("/api/orders", orderRoutes); app.use("/api/users", userRoutes);
   app.use("/api/products", productRoutes); app.use("/api/slot-items", slotItemRoutes); app.use("/api/slots", slotRoutes); app.use(errorHandler);
   const server = await new Promise(resolve => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
@@ -88,7 +95,218 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
   const owner = { method:'company', owner: admin.id };
   const manual = { packer:'manual', manual:'ready', confirmedSources:true };
   const book = async (f, courierName) => api(url(f) + '/courier-pickup', { method:'PUT', body: {
-    expectedRevision:(await get(f)).sheet.version, action:'book', courierName } });
+    expectedRevision:(await get(f)).sheet.version, action:'book', courierId: couriers[courierName] } });
+  const external = name => ({method:'courier', courierId:couriers[name] || null});
+  const pickupAction = async (f, action) => api(url(f)+'/courier-pickup', {method:'PUT',
+    body:{expectedRevision:(await get(f)).sheet.version, action}});
+  const inQueue = async (f, work) => {
+    const result = await api('/orders?limit=100&work='+work);
+    expectOK(result);
+    return result.body.data.some(row => row._id === f.order.id);
+  };
+  await Courier.updateOne({_id:couriers['Courier A']}, {phoneNumber:'+971501111222',whatsappNumber:'+971502222111',notes:'provider-private'});
+  await t.test('optional courier choice, worker privacy and early booking without premature pickup or dispatch', async () => {
+    const f = await fixture();
+    expectOK(await change(f,{packer:worker.id,plan:external()}));
+    const before = await get(f);
+    assert.equal(before.plan.courier,'');
+    assert.equal(before.pickup.state,'can_book');
+    expectOK(await change(f,{plan:external('Courier A')}));
+    const assigned = await get(f);
+    assert.equal(assigned.plan.provider.name,'Courier A');
+    assert.equal(assigned.pickup.booking,undefined);
+    assert.equal((await change(f,{plan:external('Courier B'),expectedRevision:before.sheet.version})).status,409);
+    assert.equal((await change(f,{plan:{...team,courierId:couriers.Test}})).status,400);
+    const pack = await view(f,worker);
+    assert.match(pack.handoff,/Courier A/);
+    const work = await api('/packing/my-work',{actor:worker});
+    expectOK(work);
+    assert.match(JSON.stringify(work.body),/Courier A/);
+    assert.doesNotMatch(JSON.stringify([pack,work.body]),/971501111222|971502222111|provider-private/);
+    assert.doesNotMatch(JSON.stringify((await api(url(f),{actor:customer})).body),/deliveryCourier|Courier A|971502222111/);
+    assert.equal(await inQueue(f,'courierPickup'),false);
+    expectOK(await book(f,'Courier A'));
+    assert.equal((await get(f)).pickup.state,'booked');
+    assert.equal((await change(f,{plan:external('Courier B')})).status,409);
+    assert.equal((await change(f,{plan:external()})).status,409);
+    assert.equal((await move(f,admin,'departed')).status,409);
+    assert.equal((await move(f,admin,'delivered',{note:'Attempt before packing'})).status,409);
+    assert.equal((await OrderAllocation.findById(f.allocationId)).pickedQty || 0,0);
+    assert.equal(await inQueue(f,'toDeliver'),false);
+    expectOK(await change(f,{packer:other.id}));
+    assert.match((await view(f,other)).handoff,/Courier A/);
+    expectOK(await action(f,'pick',{allocationId:f.allocationId,pickedQty:10},other));
+    expectOK(await action(f,'packed',{},other));
+    const ready = await get(f);
+    assert.equal(ready.plan.action,'handoff');
+    assert.equal(ready.pickup.state,'booked');
+    assert.equal(await inQueue(f,'toDeliver'),true);
+    assert.equal(await inQueue(f,'courierPickup'),false);
+    assert.equal((await Order.findById(f.order.id).select('+courierPickupAlert')).courierPickupAlert,undefined);
+    expectOK(await action(f,'reopen',{},admin));
+    assert.equal((await get(f)).pickup.state,'review_booking');
+    expectOK(await action(f,'packed',{},other));
+    assert.equal((await get(f)).pickup.state,'review_booking');
+    expectOK(await pickupAction(f,'keep'));
+    expectOK(await move(f,admin,'departed'));
+    expectOK(await move(f,admin,'returned'));
+    const returned = await get(f);
+    assert.equal(returned.plan.courier,'');
+    assert.equal(returned.plan.method,'undecided');
+  });
+  await t.test('pausing assignment edits covers both booking paths and preserves existing assignments', async () => {
+    const f = await fixture();
+    expectOK(await change(f, { ...manual, plan: external('Courier A') }));
+    const previous = process.env.FULFILLMENT_ENABLED;
+    process.env.FULFILLMENT_ENABLED = 'paused';
+    try {
+      assert.equal((await book(f, 'Courier B')).status, 403);
+      assert.equal((await move(f, admin, 'departed', { confirmedBooking: true, courierId: couriers['Courier B'] })).status, 403);
+      assert.equal((await get(f)).plan.courier, couriers['Courier A']);
+      expectOK(await book(f, 'Courier A'));
+      expectOK(await move(f, admin, 'departed'));
+    } finally { process.env.FULFILLMENT_ENABLED = previous; }
+  });
+  await t.test('recheck a booked pickup when quantities or the shared order total change', async () => {
+    const f = await fixture();
+    expectOK(await change(f, { packer: worker.id, plan: external('Courier A') }));
+    expectOK(await book(f, 'Courier A'));
+    const items = [{ key: 'line-0', qty: 6 }];
+    const expectedRevision = (await get(f)).sheet.version;
+    const removal = await api(url(f) + '/items-preview', { method: 'POST', body: { items: [], expectedRevision } });
+    expectOK(removal);
+    const cancellation = await api(url(f) + '/items', { method: 'PUT', body: {
+      items: [], expectedRevision, token: removal.body.data.token, cancelOrder: true, confirmedPhysicalReturn: true,
+    } });
+    assert.equal(cancellation.status, 409, JSON.stringify(cancellation.body));
+    assert.match(cancellation.body.message, /courier booking/);
+    assert.equal((await OrderAllocation.findById(f.allocationId)).qty, 10);
+    const preview = await api(url(f) + '/items-preview', { method: 'POST', body: { items, expectedRevision } });
+    expectOK(preview);
+    expectOK(await api(url(f) + '/items', { method: 'PUT', body: { items, expectedRevision, token: preview.body.data.token } }));
+    assert.equal((await get(f)).pickup.state, 'review_booking');
+    assert.match((await view(f, worker)).handoff, /Ask an admin/);
+    expectOK(await pickupAction(f, 'keep'));
+    const edit = body => api(url(f), { method: 'PUT', body });
+    expectOK(await edit({ adminToAdminNote: 'Private', deliveryCharge: 0 }));
+    assert.equal((await get(f)).pickup.state, 'booked');
+    expectOK(await edit({ extraFee: 5 }));
+    assert.equal((await get(f)).pickup.state, 'review_booking');
+    assert.equal((await get(f)).plan.canCopy, true);
+    expectOK(await pickupAction(f, 'keep'));
+    expectOK(await action(f, 'pick', { allocationId: f.allocationId, pickedQty: 6 }));
+    expectOK(await action(f, 'packed'));
+    expectOK(await edit({ deliveryCharge: 10 }));
+    assert.equal((await get(f)).plan.action, 'review_booking');
+    assert.equal((await move(f, admin, 'departed')).status, 409);
+    expectOK(await pickupAction(f, 'keep'));
+    expectOK(await move(f, admin, 'departed'));
+  });
+  await t.test('early manual pickup requires review on destination change and records cancellation before a switch',async()=>{
+    const f=await fixture();
+    expectOK(await change(f,{packer:'manual',plan:external('Courier A')}));
+    expectOK(await book(f,'Courier A'));
+    expectOK(await change(f,{details:{address:'New destination'},deliveryRevision:(await get(f)).sheet.deliveryRevision}));
+    assert.equal((await get(f)).pickup.state,'review_booking');
+    expectOK(await change(f,{plan:external('Courier B'),cancelledBooking:true}));
+    assert.equal((await get(f)).pickup.state,'can_book');
+    const history=(await Order.findById(f.order.id).select('+deliveryHistory')).deliveryHistory;
+    assert.equal(history.at(-2).action,'courier_booking_cleared');
+    assert.equal(String(history.at(-1).previousCourier),couriers['Courier A']);
+    assert.equal(history.at(-1).handler,'Courier B');
+    expectOK(await change(f,{plan:external()}));
+    assert.equal((await get(f)).plan.provider,null);
+    expectOK(await change(f,{plan:external('Courier C')}));
+    expectOK(await change(f,{plan:{method:'collection'}}));
+    assert.equal((await get(f)).plan.courier,'');
+    expectOK(await change(f,{plan:external('Courier C')}));
+    expectOK(await api(url(f)+'/cancel',{method:'POST',body:{}}));
+    assert.equal((await Order.findById(f.order.id)).deliveryCourier,undefined);
+  });
+  await t.test('deactivated providers are flagged and cannot accept a new booking or handoff',async()=>{
+    const f=await fixture();
+    expectOK(await change(f,{packer:'manual',plan:external('Courier A')}));
+    await Courier.updateOne({_id:couriers['Courier A']},{isActive:false});
+    try {
+      assert.equal((await get(f)).plan.unavailable,true);
+      assert.equal(await inQueue(f,'deliveryAttention'),true);
+      assert.equal((await book(f,'Courier A')).status,409);
+      assert.equal((await change(f,{plan:external('Courier A')})).status,409);
+    } finally { await Courier.updateOne({_id:couriers['Courier A']},{isActive:true}); }
+    expectOK(await book(f,'Courier A'));
+    expectOK(await change(f,{manual:'ready',confirmedSources:true}));
+    await Courier.updateOne({_id:couriers['Courier A']},{isActive:false});
+    try {
+      assert.equal((await get(f)).plan.action,'review_booking');
+      assert.equal(await inQueue(f,'toDeliver'),false);
+      assert.equal((await move(f,admin,'departed')).status,409);
+      expectOK(await pickupAction(f,'clear'));
+    } finally { await Courier.updateOne({_id:couriers['Courier A']},{isActive:true}); }
+  });
+  await t.test('immediate courier handoff rolls back for inactive records and snapshots the selected company', async () => {
+    const f = await fixture();
+    const courierId = couriers.Test;
+    const body = { ...manual, plan:{method:'courier'}, handoff:true, confirmedBooking:true, courierId };
+    assert.equal((await change(f,{...body,plan:external('Courier B')})).status,409);
+    await Courier.updateOne({_id:courierId}, {isActive:false});
+    assert.equal((await change(f,body)).status,409);
+    assert.equal((await get(f)).plan.manual,false);
+    await Courier.updateOne({_id:courierId}, {isActive:true});
+    expectOK(await change(f,body));
+    const order = await Order.findById(f.order.id).select('+deliveryHistory');
+    assert.equal(String(order.deliveryMovement.courier),courierId);
+    assert.deepEqual(order.deliveryHistory.slice(-2).map(e=>[e.action,String(e.courier),e.handler]),
+      [['courier_booked',courierId,'Test'],['departed',courierId,'Test']]);
+  });
+  await t.test('booked identity survives a rename and cannot be switched during handoff', async () => {
+    const f = await fixture();
+    expectOK(await change(f,{...manual,plan:{method:'courier'}}));
+    expectOK(await book(f,'Test'));
+    const courier = await Courier.findById(couriers.Test);
+    courier.name = 'New name';
+    await courier.save();
+    assert.equal((await move(f,admin,'departed',{courierId:couriers['Courier A']})).status,409);
+    expectOK(await move(f,admin,'departed'));
+    expectOK(await move(f,admin,'returned'));
+    const saved = await Order.findById(f.order.id).select('+deliveryHistory');
+    assert.equal(saved.deliveryMovement.handler,'Test');
+    assert.equal(String(saved.deliveryHistory.at(-1).courier),courier.id);
+    courier.name = 'Test';
+    await courier.save();
+  });
+  await t.test('existing directory bookings without an assignment keep their courier during manual preparation', async () => {
+    const f = await fixture();
+    expectOK(await change(f,{packer:'manual',plan:external()}));
+    expectOK(await book(f,'Courier A'));
+    await Order.updateOne({_id:f.order.id},{$unset:{deliveryCourier:1}});
+    const current = await get(f);
+    assert.equal(current.plan.courier,couriers['Courier A']);
+    assert.equal((await change(f,{plan:external('Courier B')})).status,409);
+    expectOK(await change(f,{manual:'ready',confirmedSources:true,handoff:true,confirmedBooking:true}));
+    assert.equal(String((await Order.findById(f.order.id)).deliveryMovement.courier),couriers['Courier A']);
+  });
+  await t.test('workers see a hold for inactive older bookings without a separate assignment', async () => {
+    const f = await fixture();
+    expectOK(await change(f, { packer: worker.id, plan: external() }));
+    expectOK(await book(f, 'Courier A'));
+    await Order.updateOne({_id: f.order.id}, { $unset: { deliveryCourier: 1 } });
+    await Courier.updateOne({_id: couriers['Courier A']}, { isActive: false });
+    try {
+      assert.match((await view(f, worker)).handoff, /Ask an admin/);
+      assert.equal((await get(f)).plan.action, 'review_booking');
+    } finally { await Courier.updateOne({_id: couriers['Courier A']}, { isActive: true }); }
+    assert.match((await view(f, worker)).handoff, /Courier A/);
+  });
+  await t.test('a name-only booking can still be handed off and received', async () => {
+    const f = await fixture();
+    expectOK(await change(f,{...manual,plan:{method:'courier'}}));
+    await Order.updateOne({_id:f.order.id},{$set:{courierBooking:{courierName:'Old provider',bookedAt:new Date(),bookedBy:admin._id}}});
+    expectOK(await move(f,admin,'departed'));
+    expectOK(await move(f,admin,'delivered'));
+    const saved = await Order.findById(f.order.id);
+    assert.equal(saved.deliveredBy,'Old provider');
+    assert.equal(saved.deliveryMovement.courier,undefined);
+  });
   await t.test('manual readiness, owner handoff and stale assignment', async () => {
     const f = await fixture();
     expectOK(await change(f, { plan: team }));
@@ -291,12 +509,13 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
     const browser = await chromium.launch({ headless: true });
     t.after(() => browser.close());
     const context = await browser.newContext({ permissions:['clipboard-read','clipboard-write'], viewport: { width: 390, height: 844 }, serviceWorkers:'block' });
-    await context.route('**/*', route => {
+    const routeLocal = route => {
       const url = new URL(route.request().url());
       if (url.pathname.startsWith('/api/')) return route.continue({ url: 'http://localhost:' + server.address().port + url.pathname + url.search });
       if (url.origin !== frontend) return route.abort();
       return route.continue();
-    });
+    };
+    await context.route('**/*', routeLocal);
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     const errors = [];
@@ -342,13 +561,101 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
       await press('Mark out for delivery');
       await press('Confirm receipt');
       await dialog.getByRole('heading',{name:'Delivery history'}).waitFor();
+      const early = await fixture();
+      await page.goto(frontend+'/admin/orders?pickup='+early.order.id);
+      await press('Arrange fulfillment');
+      await dialog.getByLabel('Packing',{exact:true}).selectOption(worker.id);
+      await dialog.getByRole('radio',{name:'External courier'}).check();
+      const dropdown = dialog.getByLabel('Courier',{exact:true});
+      assert.equal(await dropdown.inputValue(),'');
+      await dropdown.selectOption(couriers['Courier A']);
+      await press('Save fulfillment');
+      await dialog.waitFor({state:'hidden'});
+      await page.goto(frontend+'/admin/orders?search='+early.order.orderNumber);
+      const row = page.getByRole('article',{name:'Order '+early.order.orderNumber,exact:true});
+      await row.getByText('Courier assigned',{exact:true}).waitFor();
+      assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await row.getByText('Courier A',{exact:true}).waitFor();
+      assert.equal(await row.getByRole('button', {name:'Copy message',exact:true}).count(), 0);
+      await row.getByRole('button', { name: /^More actions for / }).click();
+      await page.getByRole('menuitem', {name:'Share with courier',exact:true}).click();
+      const copy = dialog.getByRole('button', {name:'Copy message',exact:true});
+      await dialog.getByText('+971502222111', {exact:true}).waitFor();
+      await dialog.getByText(/once the worker finishes packing/).waitFor();
+      await page.evaluate(() => navigator.clipboard.writeText('unchanged'));
+      await Courier.updateOne({_id:couriers['Courier A']}, {whatsappNumber:'+971502222112'});
+      await copy.click();
+      await page.getByText('Delivery changed. Review the current order first.').waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'unchanged');
+      await dialog.getByText('+971502222112', {exact:true}).waitFor();
+      await page.evaluate(() => {
+        window.open = () => ({ location: { replace: href => { window.chat = href; } }, close() {} });
+      });
+      await press('Open WhatsApp with message');
+      await page.waitForFunction(() => window.chat);
+      const chat = new URL(await page.evaluate(() => window.chat));
+      assert.equal(chat.origin + chat.pathname, 'https://wa.me/971502222112');
+      assert.match(chat.searchParams.get('text'), /Order destination/);
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await copy.click();
+      await page.waitForFunction(async()=> (await navigator.clipboard.readText()).includes('Order destination'));
+      assert.equal(await page.evaluate(()=>navigator.clipboard.readText()), chat.searchParams.get('text'));
+      await press('Close');
+      assert.equal((await get(early)).pickup.state,'can_book');
+      await row.getByRole('button',{name:'Delivery options',exact:true}).click();
+      await press('Arrange pickup');
+      await dialog.getByText('Courier A',{exact:true}).waitFor();
+      assert.equal(await dialog.getByRole('button',{name:'Confirm booking and handoff'}).count(),0);
+      await press('Confirm pickup booked');
+      await press('Manage booking');
+      await dialog.getByText('Pickup booked · Packing pending').waitFor();
+      assert.equal((await get(early)).pickup.state,'booked');
+      await press('Close');
+      await row.getByText('Pickup booked',{exact:true}).waitFor();
+      const packer = await browser.newPage({ viewport: { width: 320, height: 680 }, serviceWorkers: 'block' });
+      await packer.route('**/*', routeLocal);
+      packer.setDefaultTimeout(6000);
+      await packer.goto(frontend + '/packing/orders/' + early.order.id);
+      await packer.getByLabel('Email', { exact: true }).fill(worker.email);
+      await packer.getByLabel('Password', { exact: true }).fill('test-password');
+      await packer.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await packer.getByText('Keep ready for pickup by Courier A', { exact: true }).first().waitFor();
+      assert.doesNotMatch(await packer.locator('body').innerText(), /971501111222|971502222112|provider-private/);
+      assert.ok(await packer.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await packer.close();
+      const immediate = await fixture();
+      await page.goto(frontend + '/admin/orders?pickup=' + immediate.order.id);
+      await press('Arrange fulfillment');
+      await dialog.getByLabel('Packing',{exact:true}).selectOption('manual');
+      await dialog.getByRole('radio',{name:'External courier'}).check();
+      await press('Review items and mark ready');
+      await dialog.getByLabel(/I prepared/).check();
+      await dialog.getByLabel('Record handoff now').check();
+      await dialog.getByLabel('Search couriers').fill('Courier A');
+      await press('Select Courier A');
+      await press('Change courier');
+      assert.equal(await dialog.getByLabel('Search couriers').inputValue(), '');
+      await dialog.getByRole('button', {name:'Select Courier B', exact:true}).waitFor();
+      await press('Select Courier A');
+      await dialog.getByLabel(/selected person or confirmed courier/).check();
+      await press('Confirm preparation and handoff');
+      await dialog.waitFor({state:'hidden'});
+      assert.equal(String((await Order.findById(immediate.order.id)).deliveryMovement.courier),couriers['Courier A']);
       const ready=await fixture();
       expectOK(await change(ready,{...manual,plan:{method:'courier'}}));
       await page.goto(frontend+'/admin/orders?pickup='+ready.order.id);
       await press('Copy courier message');
       await page.waitForFunction(async()=> (await navigator.clipboard.readText()).includes('Order destination'));
       assert.doesNotMatch(await page.evaluate(()=>navigator.clipboard.readText()),/internal-|ring bell/);
-      await dialog.getByLabel('Courier company').fill('At Door');
+      await press('Add courier');
+      const editor = page.getByRole('dialog', {name:'Add courier'});
+      await editor.waitFor();
+      await page.keyboard.press('Escape');
+      await editor.waitFor({state:'hidden'});
+      await press('Add courier');
+      await editor.getByLabel('Courier name').fill('At Door');
+      await editor.getByRole('button',{name:'Save courier'}).click();
+      await dialog.getByText('At Door',{exact:true}).waitFor();
       page.once('dialog',d=>d.accept());
       await press('Confirm booking and handoff');
       await press('Confirm receipt');

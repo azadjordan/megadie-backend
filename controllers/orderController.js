@@ -1,4 +1,4 @@
-import { fulfillmentStaff } from '../utils/fulfillment.js';
+import { fulfillmentCouriers, fulfillmentStaff } from '../utils/fulfillment.js';
 import { activeBooking, adminPlan, clearPlan, fulfillmentEnabled } from '../utils/fulfillmentState.js';
 import { deliveryHoldsGoods, deliveryIsOut, deliveryStockLockReason } from "../utils/deliveryMovementState.js";
 import { stockReturnLockReason } from '../utils/stockReturnState.js';
@@ -849,7 +849,8 @@ export const getOrderById = asyncHandler(async (req, res) => {
     payload.stockChecksPending = stockChecks.get(String(order._id)) || 0;
     payload.customerLocation = getCustomerLocation(order.user);
     payload.courierPickup = courierPickup;
-    payload.fulfillment = adminPlan(payload, await fulfillmentStaff(), courierPickup);
+    const [staff, couriers] = await Promise.all([fulfillmentStaff(), fulfillmentCouriers()]);
+    payload.fulfillment = adminPlan(payload, staff, courierPickup, couriers);
     payload.hasWorkerWork = Boolean(workerWork);
   }
 
@@ -919,8 +920,9 @@ export const getOrdersWorkSummary = asyncHandler(async (_req, res) => {
     })
   );
 
+  const [staff, couriers] = await Promise.all([fulfillmentStaff(), fulfillmentCouriers()]);
   const [summary] = await Order.aggregate([
-    ...adminOrderListPipeline({}, await fulfillmentStaff()),
+    ...adminOrderListPipeline({}, staff, couriers),
     { $group: { _id: null, all: { $sum: 1 }, ...Object.fromEntries(ADMIN_LIST_WORK.map(key => [key, { $sum: { $cond: [adminListWorkExpression(key), 1, 0] } }])) } },
   ]);
   const { _id, ...counts } = summary || { all: 0, ...Object.fromEntries(ADMIN_LIST_WORK.map(key => [key, 0])) };
@@ -1028,9 +1030,9 @@ export const getOrders = asyncHandler(async (req, res) => {
 
   const sort = work === 'courierPickup' ? { packedAt: 1, createdAt: 1, _id: 1 } : { createdAt: -1, _id: -1 };
 
-  const staff = await fulfillmentStaff();
+  const [staff, couriers] = await Promise.all([fulfillmentStaff(), fulfillmentCouriers()]);
   const [result] = await Order.aggregate([
-    ...adminOrderListPipeline(filter, staff),
+    ...adminOrderListPipeline(filter, staff, couriers),
     ...(fulfillmentEnabled() && work === 'readyToDeliver' ? [{ $match: { $expr: adminListWorkExpression('toDeliver') } }] :
       ADMIN_LIST_WORK.includes(work) ? [{ $match: { $expr: adminListWorkExpression(work) } }] : []),
     { $facet: {
@@ -1063,7 +1065,7 @@ export const getOrders = asyncHandler(async (req, res) => {
       const row = facts.get(id);
       const packedByWorker = order.packedAt && order.packingSentAt && order.packedBy && String(order.packedBy) === String(order.packingWorker);
       const packingEvidenceMode = packingProof.get(id) || (packedByWorker ? 'none' : undefined);
-      return { ...order, ...row, fulfillment: adminPlan(order, staff, { state: row?.courierPickupState, booking: row?.courierBooking }), stockChecksPending: stockCheckCounts.get(id) || 0,
+      return { ...order, ...row, fulfillment: adminPlan(order, staff, { state: row?.courierPickupState, booking: row?.courierBooking }, couriers), stockChecksPending: stockCheckCounts.get(id) || 0,
         hasWorkerWork: workerWorkOrderIds.has(id), ...(packingEvidenceMode && { packingEvidenceMode }),
         ...(row?.courierPickupState === 'needs_pickup' ? { pickupMissingDetails: resolveOrderDelivery(order).missingFields.length > 0 } : {}),
       };
@@ -1332,7 +1334,7 @@ export const updateOrder = asyncHandler(async (req, res) => {
     throw new Error("Order not found.");
   }
 
-  if (['pickupPlan','deliveryOwner','manualPreparationAt','driverInstructions','courierBooking'].some(key => Object.hasOwn(req.body, key)) || Object.hasOwn(req.body, "deliveryWorker") || Object.hasOwn(req.body, "deliveryDetails") || Object.hasOwn(req.body, "deliveryRevision") || Object.hasOwn(req.body, "assignedTo") || Object.hasOwn(req.body, "preparationMode")) {
+  if (['pickupPlan','deliveryCourier','deliveryOwner','manualPreparationAt','driverInstructions','courierBooking'].some(key => Object.hasOwn(req.body, key)) || Object.hasOwn(req.body, "deliveryWorker") || Object.hasOwn(req.body, "deliveryDetails") || Object.hasOwn(req.body, "deliveryRevision") || Object.hasOwn(req.body, "assignedTo") || Object.hasOwn(req.body, "preparationMode")) {
     res.status(400); throw new Error("Use the order delivery-details endpoint to edit its destination or assignment.");
   }
 
@@ -1508,6 +1510,10 @@ export const updateOrder = asyncHandler(async (req, res) => {
     order.deliveryDetails = getCustomerDeliveryDefaults(customer);
     order.deliveryRevision = revision + 1;
     changes.deliveryDetails = { resetToCustomerDefault: true };
+  }
+  if (fulfillmentEnabled() && activeBooking(order) &&
+      (order.isModified('deliveryCharge') || order.isModified('extraFee'))) {
+    order.courierBooking.reviewRequiredAt = new Date();
   }
   // Fence all generic edits against concurrent dispatch, packing and reservation writes.
   const revisionFilter = (order.reservationRevision || 0) === 0

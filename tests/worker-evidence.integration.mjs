@@ -316,7 +316,7 @@ test('photo evidence stays with the worker completion and expires independently'
     await packerPage.getByRole('button', { name: 'Mark packed', exact: true }).click();
     let dialog = packerPage.getByRole('dialog', { name: 'Mark packed' });
     const products = dialog.getByRole('group', { name: 'Products and quantities' });
-    const carton = dialog.getByRole('group', { name: 'Packed carton' });
+    const carton = dialog.getByRole('group', { name: 'Packed & Labelled Carton' });
     await choosePhoto(packerPage, products, 'Choose from gallery', null, 'products.png');
     await dialog.getByRole('img', { name: 'Selected photo 1' }).waitFor();
     await choosePhoto(packerPage, dialog, 'Replace photo 1', null, 'replacement.png');
@@ -407,7 +407,7 @@ test('photo evidence stays with the worker completion and expires independently'
     const sharing = adminPage.getByRole('button', { name: 'Share selected photos' });
     await sharing.waitFor();
     assert.equal(await sharing.isDisabled(), true);
-    await adminPage.getByRole('checkbox', { name: 'Packed carton 1' }).check();
+    await adminPage.getByRole('checkbox', { name: 'Packed & Labelled Carton 1' }).check();
     await adminPage.getByRole('checkbox', { name: 'Pickup location' }).check();
     await sharing.click();
     await adminPage.waitForFunction(() => window.sent);
@@ -446,7 +446,7 @@ test('photo evidence stays with the worker completion and expires independently'
     await evidence.getByRole('button', { name: 'Retry history', exact: true }).click();
     await evidence.getByText('Cartons by the door.').waitFor();
     await evidence.getByText('Products and quantities').waitFor();
-    await evidence.getByText('Packed carton', { exact: true }).waitFor();
+    await evidence.getByText('Packed & Labelled Carton', { exact: true }).waitFor();
     await evidence.getByText('Pickup location at packing').waitFor();
     await evidence.getByText('Reception prohibits photography.').waitFor();
     await evidence.getByRole('button', { name: 'View photo 1' }).click();
@@ -476,6 +476,26 @@ test('photo evidence stays with the worker completion and expires independently'
     await adminPage.goto(browserOrigin + '/admin/orders?search=' + encodeURIComponent(pickup.orderNumber));
     await adminPage.getByRole('table', { name: 'Admin orders' }).getByRole('group', { name: 'Preparation', exact: true })
       .getByText('No photo · reason recorded', { exact: true }).waitFor();
+
+    await adminPage.evaluate(() => {
+      Object.defineProperty(navigator, 'canShare', { value: ({ files }) => files.length > 0 });
+      Object.defineProperty(navigator, 'share', { value: async ({ files }) => { window.shared = files.map(file => file.name); } });
+    });
+    await adminPage.getByRole('button', { name: /^More actions for / }).click();
+    await adminPage.getByRole('menuitem', { name: 'Share with courier', exact: true }).click();
+    const preview = adminPage.getByRole('dialog', { name: 'Share with courier' });
+    await preview.getByText(/Warehouse entrance test/).waitFor();
+    const location = preview.getByRole('checkbox', { name: 'Pickup location' });
+    await location.waitFor();
+    assert.equal(await location.isChecked(), true);
+    await location.uncheck();
+    const send = preview.getByRole('button', { name: 'Share selected photos' });
+    assert.equal(await send.isDisabled(), true);
+    await location.check();
+    await send.click();
+    await adminPage.waitForFunction(() => window.shared);
+    assert.deepEqual(await adminPage.evaluate(() => window.shared), ['pickup-location.jpg']);
+    await preview.getByRole('button', { name: 'Close' }).click();
 
     await adminPage.goto(browserOrigin + '/admin/orders/' + pickup.id);
     await adminPage.getByRole('button', { name: 'Arrange pickup', exact: true }).click();

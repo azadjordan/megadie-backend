@@ -64,9 +64,9 @@ export async function listActiveWorkerWork(actor, query = {}) {
     throw new ReservationError('Invalid active-work page.', 400);
   }
   // One order query deduplicates combined assignments before grouping/paging.
-  const orders = await Order.find(activeWorkerOrderFilter(actor._id)).select('orderNumber user packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt allocationStatus deliveryDetails pickupPlan manualPreparationAt deliveryOwner driverInstructions +courierBooking createdAt +packingHelp +packingReports +reservationRevision')
+  const orders = await Order.find(activeWorkerOrderFilter(actor._id)).select('orderNumber user packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt allocationStatus deliveryDetails pickupPlan manualPreparationAt deliveryOwner driverInstructions createdAt +packingHelp +packingReports +reservationRevision')
     .populate('user', 'name deliveryContactName deliveryPhoneNumber phoneNumber secondaryPhoneNumber address deliveryGoogleMapsUrl deliveryNotes')
-    .populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').populate('deliveryOwner', 'name isAdmin canDeliverAsOwner')
+    .withCourierHandoff().populate('packingWorker', 'name isWorker').populate('deliveryWorker', 'name isWorker').populate('deliveryOwner', 'name isAdmin canDeliverAsOwner')
     .sort({ createdAt: 1, _id: 1 }).lean();
   const rows = orders.length ? await OrderAllocation.find({ order: { $in: orders.map(order => order._id) }, status: { $ne: 'Cancelled' } })
     .populate('product', 'name sku packingUnit').populate('slot', 'label store isActive').sort({ createdAt: 1, _id: 1 }).lean() : [];

@@ -72,8 +72,8 @@ export const listPackingOrders = handle(async (req, res) => {
       const requested = Math.max(1, Math.min(10000, parseInt(req.query[`${key}Page`], 10) || 1));
       const queuePage = Math.min(requested, Math.max(1, Math.ceil(total / queueLimit)));
       const rows = total ? await Order.find({ $and: [filter, match] })
-        .select("orderNumber user assignedTo packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt +packingHelp +reservationRevision pickupPlan deliveryOwner manualPreparationAt +courierBooking")
-        .populate('packingWorker deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner')
+        .select("orderNumber user assignedTo packingWorker deliveryWorker preparationMode packingSentAt packedAt deliveryMovement orderItems status stockFinalizedAt +packingHelp +reservationRevision pickupPlan deliveryOwner manualPreparationAt")
+        .withCourierHandoff().populate('packingWorker deliveryWorker', 'name isWorker').populate('deliveryOwner','name isAdmin canDeliverAsOwner')
         .populate("user", "name").sort({ packingSentAt: 1, _id: 1 })
         .skip((queuePage - 1) * queueLimit).limit(queueLimit).lean() : [];
       return { key, rows, pagination: { page: queuePage, total, hasNext: queuePage * queueLimit < total } };

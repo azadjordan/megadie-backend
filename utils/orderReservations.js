@@ -53,7 +53,7 @@ export async function lockOrder(orderId, session, { expectedRevision, allowPacke
     else filter.reservationRevision = expectedRevision;
   }
   const order = await Order.findOneAndUpdate(filter, { $inc: { reservationRevision: 1 } }, { new: true, session })
-    .select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory" + (includeItemChanges ? " +itemChanges" : ""));
+    .select("+reservationRevision +packingReports +packingReportsRevision +packingActivity +packingHelp +deliveryHistory" + (includeItemChanges ? " +itemChanges +courierBooking" : ""));
   if (!order) {
     if (!await Order.exists({ _id: orderId }).session(session)) throw new ReservationError("Order not found.", 404);
     throw new ReservationError("Order changed. Refresh packing progress and review before saving.");

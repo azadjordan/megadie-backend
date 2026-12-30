@@ -161,7 +161,11 @@ export async function saveOrderItems({ orderId, actor, expectedRevision, items, 
       order.deliveredAt = null; order.allocationStatus = "Unallocated"; order.allocatedAt = null;
       order.packingSummary = { totalItems: new Set(order.orderItems.map(i => id(i.product))).size, collectedItems: 0, inProgressItems: 0, needsHelp: false };
       for (const request of order.packingHelp || []) if (!request.resolvedAt) request.resolvedAt = new Date();
-    } else order.orderItems = plan.items;
+    } else {
+      order.orderItems = plan.items;
+      // An early booking can now predate a change in carton contents or order total.
+      if (fulfillmentEnabled() && activeBooking(order)) order.courierBooking.reviewRequiredAt = new Date();
+    }
     await order.save({ session });
     if (!plan.cancelOrder) await recomputeAllocationStatus(orderId, session);
     if (plan.cancelOrder && order.pickupPlan) await syncCourierPickupAlert(orderId, session);
