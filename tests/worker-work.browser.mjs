@@ -53,7 +53,7 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
         const { todo, waiting, failWork } = state;
         if (state.holdWork) await state.holdWork;
         if (failWork) return reply({ message: 'Could not load work.' }, 503);
-        return reply({ inventoryResume: state.resume, groups: Object.fromEntries(Object.entries({ todo, waiting }).map(([group, total]) => {
+        return reply({ makeSpaceAvailable: state.inventory, inventoryResume: state.resume, groups: Object.fromEntries(Object.entries({ todo, waiting }).map(([group, total]) => {
           const page = Math.min(Number(url.searchParams.get(group + 'Page')) || 1, Math.max(1, Math.ceil(total / 12)));
           const data = Array.from({ length: Math.min(12, Math.max(0, total - (page - 1) * 12)) }, (_, index) => ({
             group, kind: 'packing', orderId: readyToPack ? orderId : `${group}-${page}-${index}`, orderNumber: `ORD-${index}`, customerName: 'Assigned job',
@@ -62,6 +62,9 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
           return [group, { data, pagination: { total, page, hasNext: page * 12 < total } }];
         })) });
       }
+      if (path === '/packing/make-space') return reply({ data: { workflow: 'organize', enabled: true, routes: [], check: {} } });
+      if (path === '/packing/check-slots') return reply({ data: { options: [], pending: [] } });
+      if (path === '/packing/make-space/history' || path === '/packing/check-slots/history') return reply({ data: [] });
       if (path === '/packing/returns/recent') return reply({ completedCount: 2, refreshAt: midnight, data: [], pagination: { page: 1, total: 0, pages: 1 } });
       if (path === '/packing/returns/' + orderId) return reply({ data: {
         state: 'completed', completedAt: aged ? '2026-11-18T10:00:00Z' : '2026-11-20T10:00:00Z', expiresAt,
@@ -77,6 +80,45 @@ test('worker active and recent work views', { timeout: 60000 }, async t => {
     await page.clock.install({ time: new Date(now) });
     return { page, state };
   }
+
+  for (const width of [320, 1440]) await t.test(`worker navigation stays mounted and aligned at ${width}px`, async t => {
+    const { page, state } = await fixture(t, width, { daytime: true });
+    state.inventory = true;
+    state.todo = 12;
+    await page.goto(origin + '/packing');
+    const nav = page.getByRole('navigation', { name: 'My work sections' });
+    const link = name => nav.getByRole('link', { name, exact: true });
+    await link('Inventory').waitFor();
+    const original = await nav.elementHandle();
+    const positions = async () => Promise.all([nav, link('Orders'), link('Inventory'), nav.getByRole('link', { name: /^Recent / })]
+      .map(item => item.boundingBox()));
+    const initial = await positions();
+    const center = box => box.x + box.width / 2;
+    const [bar, orders, inventory, recent] = initial;
+    assert.ok(Math.abs(center(orders) - center(await link('Active orders').boundingBox())) < 2);
+    assert.ok(Math.abs(center(inventory) - center(recent)) < 2);
+    const refresh = await nav.getByRole('button', { name: 'Refresh active orders' }).boundingBox();
+    assert.ok(recent.x + recent.width <= refresh.x);
+    for (const [tab, target] of [
+      ['Inventory', 'No suitable moves right now.'], ['Check', 'Slot checks'],
+      ['Recent inventory', 'No recorded moves or checks yet.'], ['Orders', 'Assigned job'],
+      ['Recent orders', 'Packing and deliveries'], ['Inventory', 'No suitable moves right now.'],
+    ]) {
+      await link(tab).click();
+      await page.getByText(target, { exact: true }).first().waitFor();
+      assert.ok(await original.evaluate(el => el.isConnected), tab + ' remounted the navigation');
+      assert.deepEqual(await positions(), initial, tab);
+      if (tab === 'Inventory' || tab === 'Check' || tab === 'Recent inventory') {
+        const layout = await nav.evaluate(el => el.nextElementSibling.getBoundingClientRect().toJSON());
+        assert.equal(layout.x, bar.x);
+        assert.equal(layout.width, bar.width);
+        const first = center(await link('Organize').boundingBox());
+        const middle = center(await link('Check').boundingBox());
+        assert.ok(Math.abs((first + center(recent)) / 2 - middle) < 1);
+      }
+    }
+    assert.deepEqual(state.unexpected, []);
+  });
 
   for (const width of [320, 1440]) await t.test(`recorded slots remain readable through packing, delivery and history at ${width}px`, async t => {
     const { page, state } = await fixture(t, width, { daytime: true });

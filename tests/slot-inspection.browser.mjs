@@ -39,6 +39,8 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
     if (path === '/users/session/activity') return reply({ data: metadata });
     if (path === '/site-settings/maintenance-notice') return reply({ data: { enabled: false } });
     if (path === '/packing/my-work') return reply({ groups: { todo: assigned ? { ...empty, pagination: { ...empty.pagination, total: 1 } } : empty, waiting: empty }, makeSpaceAvailable: false });
+    if (path === '/packing/check-slots/history') return reply({ data: job?.state === 'completed'
+      ? [{ id: jobId, completedAt: new Date(now).toISOString(), labels: ['A1-AE1'], corrections: 2, duringMove: false }] : [] });
     if (path === '/packing/check-slots' && method === 'GET') return reply({ data: {
       target: 8, todayCount: job?.state === 'completed' ? 2 : 0,
       options: [{ id: slotId, label: 'A1-AE1', checkedAt: null, products: 1, available: !job || job.state === 'completed' },
@@ -126,6 +128,10 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   assert.equal(await page.getByRole('button', { name: /another slot/i }).count(), 0);
   await next.click();
   await page.getByText('A1-AE1 checked successfully').waitFor();
+  await page.getByRole('link', { name: 'Back to Check Slots' }).first().click();
+  await page.getByRole('link', { name: 'Recent inventory' }).click();
+  await page.getByText('Slot checked · 2 corrections').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Moves' }).count(), 0);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].sheets.length, 1);
   assert.deepEqual(writes[0].sheets[0].items, [

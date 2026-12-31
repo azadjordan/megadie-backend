@@ -17,6 +17,7 @@ router.get('/my-work', activeWork.list);
 router.get('/recent-work', work.list);
 router.get('/make-space', makeSpace.overview);
 router.get('/check-slots', inspection.overview);
+router.get('/check-slots/history', inspection.history);
 router.post('/check-slots', requireTrustedOrigin, inspection.start);
 router.get('/check-slots/:id/products', inspection.products);
 router.get('/check-slots/:id', inspection.read);

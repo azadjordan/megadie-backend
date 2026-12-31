@@ -304,6 +304,7 @@ async function pauseInspection(inspection, body, session) {
   inspection.state = 'pending';
   await releaseShelves(inspection, [...marked], session);
   if (marked.size) {
+    await invalidateCounts([...marked], session);
     inspection.shelves = inspection.shelves.filter(shelf => marked.has(id(shelf.slotId)));
   }
 }
@@ -339,7 +340,11 @@ export async function beginMoveCheck(job, session, reuse = false) {
         job.phase = 'ready';
         return;
       }
-    } else await invalidateCounts(ids, session);
+    } else if (job.phase === 'moving') {
+      // Stock may already be in hand. Before moving, a voluntary recount
+      // only overrides reuse for this attempt, leaving the original clock intact.
+      await invalidateCounts(ids, session);
+    }
   }
   const inspection = new SlotInspection({ manualCounts: true, warehouse, worker: job.worker, workerName: job.workerName,
     organizeJob: job._id, startKey: 'organize-' + job._id + '-' + job.version, startSlot: ids[0] });
@@ -356,7 +361,6 @@ export async function changeMoveCheck(job, body, session) {
   if (job.staged) {
     await verifyHeldPair(job, inspection, session);
     if (body.action === 'recheck' && job.sourceResult === 'recent' && !inspection.identificationSlots.length) {
-      await invalidateCounts(inspection.heldSlots, session);
       job.sourceResult = job.sourceCountAt = undefined;
       return 'checking';
     }
@@ -516,6 +520,19 @@ export async function inspectionOverview(actor, includeProgress = true) {
     })) };
 }
 
+// Workers can review their own completed checks without the admin count sheets.
+export async function workerInspectionHistory(actor) {
+  workerOnly(actor);
+  const rows = await SlotInspection.find({ warehouse, worker: actor._id, state: 'completed' })
+    .sort({ completedAt: -1, _id: -1 }).limit(20)
+    .select('completedAt organizeJob shelves.label shelves.correctionCount').lean();
+  return rows.map(row => ({
+    id: id(row), completedAt: row.completedAt, duringMove: Boolean(row.organizeJob),
+    labels: row.shelves.map(shelf => shelf.label),
+    corrections: row.shelves.reduce((sum, shelf) => sum + (shelf.correctionCount || 0), 0),
+  }));
+}
+
 export async function searchInspectionProducts(actor, key, rawTerm) {
   const inspection = await readInspection(actor, key);
   if (inspection.state !== 'checking') fail('Open the inspection before searching.');
@@ -598,6 +615,7 @@ export async function saveMoveSlot(job, body, session) {
     const destination = inspection.shelves[1];
     validateCountRows(destination.expected, items, { manual: true });
     if (corrected || !recentCount(job.sourceCountAt)) {
+      if (corrected) await invalidateCounts(inspection.heldSlots, session);
       // Keep the destination observation private until we can reconcile both.
       destination.observedAt = new Date();
       await saveDrafts(inspection, sheets, session);
@@ -638,6 +656,7 @@ export async function saveMoveSlot(job, body, session) {
   const before = new Map(source.expected.map(row => [id(row.productId), row.quantity]));
   const linked = [...counts].some(([key, row]) => row.decision === 'confirmed' &&
     (other.has(key) || row.quantity > (before.get(key) || 0)));
+  if (corrected) await invalidateCounts(inspection.heldSlots, session);
   if (corrected || !recentCount(job.destinationCountAt)) job.destinationCountAt = undefined;
   job.sourceInspection = inspection._id;
   if (linked) {
