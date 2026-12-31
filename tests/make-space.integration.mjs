@@ -650,13 +650,14 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     const stamp = (slot, hours) => Slot.updateOne({ _id: slot._id }, { $set: { trustedCountAt: new Date(Date.now() - hours * 3600000) } });
     const first = await action(await open(), 'save_slot', sheet(source, 2));
     await close(await action(first, 'save_slot', sheet(target, 4)));
+    await stamp(source, 6 * 24);
     const both = await open();
     assert.equal(both.phase, 'ready');
     assert.equal(both.inspection, undefined);
     assert.equal(await Slot.countDocuments({ makeSpaceJob: both.id }), 2);
     const resumed = await action(await action(both, 'pause', { verified: true }), 'resume');
     assert.equal(resumed.phase, 'ready');
-    await stamp(target, 73);
+    await stamp(target, 7 * 24 + 1);
     const one = await action(resumed, 'begin');
     assert.equal(one.sourceResult, 'recent');
     assert.equal(one.phase, 'checking');
@@ -665,7 +666,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     assert.equal(saved.sourceCountAt, both.sourceCountAt);
     assert.equal((await get(saved)).check.count, 1);
     await close(saved);
-    await stamp(source, 72);
+    await stamp(source, 7 * 24);
     const onlyTarget = await open();
     assert.equal(onlyTarget.sourceResult, undefined);
     const ready = await action(onlyTarget, 'save_slot', sheet(source, 2));
@@ -736,11 +737,19 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
       else await route.continue();
     });
     await page.goto(browserOrigin + '/packing');
-    const makeSpaceTab = page.getByRole('link', { name: 'Organize Stock', exact: true });
+    const makeSpaceTab = page.getByRole('link', { name: 'Organize', exact: true });
+    const checkTab = page.getByRole('link', { name: 'Check', exact: true });
     const activeTab = page.getByRole('link', { name: 'Active orders', exact: true });
     const recentTab = page.getByRole('link', { name: 'Recent orders', exact: true });
     assert.equal(await activeTab.getAttribute('aria-current'), 'page');
+    assert.equal(await page.getByRole('link', { name: 'Go to inventory' }).getAttribute('href'), '/packing/make-space');
     await page.getByRole('link', { name: 'Inventory', exact: true }).click();
+    assert.equal(await makeSpaceTab.getAttribute('aria-current'), 'page');
+    const nav = page.getByRole('navigation', { name: 'My work sections' });
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Orders', 'Inventory', 'Organize', 'Check']);
+    await checkTab.click();
+    await page.getByRole('heading', { name: 'Slot checks' }).waitFor();
+    assert.equal(await checkTab.getAttribute('aria-current'), 'page');
     await makeSpaceTab.click();
     const suggestion = page.locator('article').filter({ has: page.getByRole('heading', { name: 'F1 → F2', exact: true }) });
     await suggestion.getByLabel('More options for ' + source.label).click();
@@ -756,7 +765,7 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
     await page.getByRole('heading', { name: 'Packing and deliveries', exact: true }).waitFor();
     assert.equal(await page.getByRole('heading', { name: 'Move history', exact: true }).count(), 0);
     await page.getByRole('link', { name: 'Inventory', exact: true }).click();
-    await makeSpaceTab.click();
+    assert.equal(await makeSpaceTab.getAttribute('aria-current'), 'page');
     await suggestion.getByRole('button', { name: 'Review move' }).click();
     async function enterCounts(tab, values) {
       await tab.getByRole('button', { name: 'Check slots', exact: true }).click();
@@ -905,6 +914,8 @@ test('warehouse moves use guarded slots and durable placement results', { skip: 
       await stagedPage.getByRole('heading', { name: 'Slot freed', exact: true }).waitFor();
       await stagedPage.getByRole('link', { name: 'Back to Organize Stock', exact: true }).click();
     }
-    await stagedPage.getByText('No suitable moves right now. Check again later.', { exact: true }).waitFor();
+    await stagedPage.getByText('No suitable moves right now.', { exact: true }).waitFor();
+    await stagedPage.getByRole('link', { name: 'Check slots', exact: true }).click();
+    await stagedPage.getByRole('heading', { name: 'Slot checks' }).waitFor();
   });
 });

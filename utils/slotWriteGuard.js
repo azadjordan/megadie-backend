@@ -6,8 +6,10 @@ export function invalidateCounts(ids, session) {
     { $unset: { trustedCountAt: 1 } }, { session, timestamps: false });
 }
 
+const countValidityMs = 7 * 24 * 60 * 60 * 1000;
+
 export function recentCount(at, now = Date.now()) {
-  return at instanceof Date && +at <= now && now - at < 72 * 3600000;
+  return at instanceof Date && +at <= now && now - at < countValidityMs;
 }
 
 export class ReservationError extends Error {

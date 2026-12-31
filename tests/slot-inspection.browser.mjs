@@ -65,7 +65,11 @@ test('mobile Check Slots walks through a correction and an unexpected product', 
   });
   const page = await context.newPage();
   await page.clock.install();
-  await page.goto(origin + '/packing/check-slots');
+  await page.goto(origin + '/packing');
+  assert.equal(await page.getByRole('link', { name: 'Go to inventory' }).getAttribute('href'), '/packing/check-slots');
+  await page.getByRole('link', { name: 'Inventory', exact: true }).click();
+  assert.equal(await page.getByRole('link', { name: 'Check', exact: true }).getAttribute('aria-current'), 'page');
+  assert.equal(await page.getByRole('link', { name: 'Organize', exact: true }).count(), 0);
   await page.getByRole('button', { name: 'Check slot', exact: true }).click();
   page.setDefaultTimeout(5000);
   const input = page.getByLabel(/Actual quantity for White/);

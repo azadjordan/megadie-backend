@@ -5,6 +5,17 @@ import { randomUUID } from 'node:crypto';
 import { fixture } from './helpers/organizeStockFixture.mjs';
 import { organizePair, planOrganization } from '../utils/organizeStockPlanner.js';
 import { updateInspection } from '../utils/slotInspection.js';
+import { recentCount } from '../utils/slotWriteGuard.js';
+
+test('verified slot counts expire exactly seven days after the physical count', () => {
+  const counted = new Date('2026-12-28T12:30:00+04:00');
+  const expires = Date.parse('2027-01-04T12:30:00+04:00');
+  assert.equal(recentCount(counted, expires - 1), true);
+  assert.equal(recentCount(counted, expires), false);
+  assert.equal(recentCount(counted, expires + 1), false);
+  assert.equal(recentCount(counted, +counted - 1), false);
+  assert.equal(recentCount(undefined, expires - 1), false);
+});
 
 const slot = (label, contents, overrides = {}) => ({
   _id: label, label, store: 'AE1', unit: label[0], position: +label.slice(1), cbm: 50,
