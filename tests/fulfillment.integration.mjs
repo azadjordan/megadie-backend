@@ -644,9 +644,11 @@ test("end-to-end fulfillment guards and operator roles", { skip: !uri || process
       const ready=await fixture();
       expectOK(await change(ready,{...manual,plan:{method:'courier'}}));
       await page.goto(frontend+'/admin/orders?pickup='+ready.order.id);
-      await press('Copy courier message');
+      await press('Share with courier');
+      await press('Copy message');
       await page.waitForFunction(async()=> (await navigator.clipboard.readText()).includes('Order destination'));
       assert.doesNotMatch(await page.evaluate(()=>navigator.clipboard.readText()),/internal-|ring bell/);
+      await press('Back');
       await press('Add courier');
       const editor = page.getByRole('dialog', {name:'Add courier'});
       await editor.waitFor();

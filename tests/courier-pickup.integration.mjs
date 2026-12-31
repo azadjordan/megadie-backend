@@ -195,7 +195,11 @@ test('courier pickup work, booking and alerts follow the admin handoff', { skip:
 
     const dialog = page.getByRole('dialog', { name: 'Delivery', exact: true });
     await dialog.getByRole('heading', { name: 'Needs courier pickup' }).waitFor();
-    await dialog.getByRole('button', { name: 'Copy courier message', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Share with courier', exact: true }).click();
+    const preview = page.getByRole('dialog', { name: 'Share with courier', exact: true });
+    await preview.getByRole('button', { name: 'Copy message', exact: true }).click();
+    await page.getByText('Courier message copied.', { exact: true }).waitFor();
+    await preview.getByRole('button', { name: 'Back', exact: true }).click();
     assert.equal((await read(legacy.id)).state, 'needs_pickup');
     await dialog.getByRole('button', {name:'Select Courier B'}).click();
     await dialog.getByRole('button', { name: 'Confirm pickup booked', exact: true }).click();
